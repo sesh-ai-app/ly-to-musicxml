@@ -1,0 +1,49 @@
+name: Tests
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+env:
+  # LilyPond 2.27.6, the official Linux x86-64 binary release. The release page
+  # publishes no checksum; this SHA-256 was computed from the download on
+  # 2026-12-30 (docs/event-recorder-trial.md).
+  LILYPOND_VERSION: "2.27.6"
+  LILYPOND_SHA256: "78602d5f28c673bb2488e8731db14b38df4206ef48e9937f141c73edd074a52c"
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.10", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Install LilyPond
+        run: |
+          archive="lilypond-${LILYPOND_VERSION}-linux-x86_64.tar.gz"
+          curl --fail --silent --show-error --location --output "$RUNNER_TEMP/$archive" \
+            "https://gitlab.com/api/v4/projects/lilypond%2Flilypond/packages/generic/lilypond/${LILYPOND_VERSION}/${archive}"
+          echo "${LILYPOND_SHA256}  $RUNNER_TEMP/$archive" | sha256sum --check
+          tar -xzf "$RUNNER_TEMP/$archive" -C "$RUNNER_TEMP"
+          echo "LY_TO_MUSICXML_LILYPOND_BIN=$RUNNER_TEMP/lilypond-${LILYPOND_VERSION}/bin/lilypond" >> "$GITHUB_ENV"
+
+      - name: Check LilyPond version
+        run: |
+          "$LY_TO_MUSICXML_LILYPOND_BIN" --version | head -1 | grep -F "GNU LilyPond ${LILYPOND_VERSION}"
+
+      - name: Install test dependencies
+        run: python -m pip install -e ".[test]"
+
+      - name: Run tests
+        run: python -m pytest -q
