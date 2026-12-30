@@ -1,0 +1,345 @@
+%% record-events.ily: record every music event LilyPond translates.
+%%
+%% Part of ly-to-musicxml (MIT). Trial version for task F1 of the
+%% lilypond-conversion spec. It adds one Scheme engraver to the contexts listed
+%% in `recorder-context-types` and writes one JSON object per line to the file
+%% named by `recorder-output-path`, which the including file defines first.
+%%
+%% Records:
+%%   {"rec":"context-start", ...}  a context was created (with its parent)
+%%   {"rec":"context-end", ...}    a context ended
+%%   {"rec":"event", ...}          a music event reached a context
+%%   {"rec":"property", ...}       a watched property changed where it is set
+
+#(use-modules (ice-9 format))
+
+#(define recorder-port
+   (let ((port (open-output-file recorder-output-path)))
+     (set-port-encoding! port "UTF-8")
+     port))
+
+#(define recorder-context-numbers (make-hash-table))
+#(define recorder-next-number 0)
+
+#(define (recorder-context-number ctx)
+   (or (hashq-ref recorder-context-numbers ctx)
+       (begin
+         (set! recorder-next-number (1+ recorder-next-number))
+         (hashq-set! recorder-context-numbers ctx recorder-next-number)
+         recorder-next-number)))
+
+%% -- JSON ------------------------------------------------------------------
+
+#(define (recorder-json-string s)
+   (let ((out (open-output-string)))
+     (write-char #\" out)
+     (string-for-each
+      (lambda (c)
+        (cond ((char=? c #\") (display "\\\"" out))
+              ((char=? c #\\) (display "\\\\" out))
+              ((char=? c #\newline) (display "\\n" out))
+              ((char=? c #\tab) (display "\\t" out))
+              ((< (char->integer c) 32) (format out "\\u~4,'0x" (char->integer c)))
+              (else (write-char c out))))
+      s)
+     (write-char #\" out)
+     (get-output-string out)))
+
+%% A value is converted as: string, symbol -> string; exact rational -> "n/d"
+%% string (integers stay numbers); boolean; list of (key . value) pairs whose
+%% keys are symbols -> object; other list -> array; anything else -> its
+%% written form as a string.
+#(define (recorder-object? v)
+   (and (pair? v) (list? v) (every (lambda (e) (and (pair? e) (symbol? (car e)))) v)))
+
+#(define (recorder-json v)
+   (cond ((string? v) (recorder-json-string v))
+         ((symbol? v) (recorder-json-string (symbol->string v)))
+         ((boolean? v) (if v "true" "false"))
+         ((and (number? v) (exact? v) (integer? v)) (number->string v))
+         ((and (number? v) (exact? v) (rational? v)) (recorder-json-string (number->string v)))
+         ((real? v) (number->string v))
+         ((null? v) "[]")
+         ((recorder-object? v)
+          (string-append
+           "{"
+           (string-join
+            (map (lambda (e) (string-append (recorder-json-string (symbol->string (car e))) ":" (recorder-json (cdr e)))) v)
+            ",")
+           "}"))
+         ((list? v) (string-append "[" (string-join (map recorder-json v) ",") "]"))
+         (else (recorder-json-string (format #f "~a" v)))))
+
+#(define (recorder-write! alist)
+   (display (recorder-json alist) recorder-port)
+   (newline recorder-port))
+
+%% -- values ----------------------------------------------------------------
+
+#(define (recorder-moment m)
+   (if (ly:moment? m)
+       `((main . ,(ly:moment-main m)) (grace . ,(ly:moment-grace m)))
+       #f))
+
+#(define (recorder-pitch p)
+   `((step . ,(ly:pitch-notename p))
+     (alter . ,(ly:pitch-alteration p))
+     (octave . ,(ly:pitch-octave p))))
+
+#(define (recorder-duration d)
+   `((log . ,(ly:duration-log d))
+     (dots . ,(ly:duration-dot-count d))
+     (scale . ,(ly:duration-scale d))
+     (length . ,(ly:moment-main (ly:duration->moment d)))))
+
+#(define (recorder-origin loc)
+   (if (ly:input-location? loc)
+       (let ((flcc (ly:input-file-line-char-column loc)))
+         `((file . ,(car flcc)) (line . ,(cadr flcc)) (column . ,(cadddr flcc))))
+       #f))
+
+#(define (recorder-text t)
+   (cond ((string? t) t)
+         ((markup? t) (markup->string t))
+         (else #f)))
+
+#(define (recorder-music-name m)
+   (cond ((ly:music? m) (ly:music-property m 'name))
+         ((ly:stream-event? m) (car (ly:event-property m 'class)))
+         (else #f)))
+
+#(define (recorder-articulation a)
+   (let ((get (lambda (sym)
+                (cond ((ly:music? a) (ly:music-property a sym #f))
+                      ((ly:stream-event? a) (ly:event-property a sym #f))
+                      (else #f)))))
+     (filter cdr
+             `((name . ,(recorder-music-name a))
+               (type . ,(get 'articulation-type))
+               (direction . ,(get 'direction))
+               (span-direction . ,(get 'span-direction))
+               (text . ,(recorder-text (get 'text)))))))
+
+%% The event properties copied into each record when present.
+#(define recorder-event-fields
+   '(pitch duration text span-direction direction articulation-type
+     articulations figure alteration alteration-bracket augmented
+     augmented-slash diminished no-continuation bracket-start bracket-stop
+     numerator denominator repeat-count return-count volta-numbers
+     alternative-dir alternative-increment tempo-unit metronome-count
+     drum-type tremolo-type break-penalty bar-type label measure-length
+     duration grace-slash))
+
+#(define (recorder-event-value sym v)
+   (cond ((ly:pitch? v) (recorder-pitch v))
+         ((ly:duration? v) (recorder-duration v))
+         ((ly:moment? v) (recorder-moment v))
+         ((eq? sym 'text) (recorder-text v))
+         ((eq? sym 'articulations) (map recorder-articulation v))
+         ((and (pair? v) (number? (car v)) (number? (cdr v))) (list (car v) (cdr v)))
+         ((procedure? v) #f)
+         ((ly:music? v) (recorder-music-name v))
+         (else v)))
+
+#(define (recorder-event-props ev)
+   (filter (lambda (e) (cdr e))
+           (map (lambda (sym)
+                  (let ((v (ly:event-property ev sym #f)))
+                    (cons sym (and v (recorder-event-value sym v)))))
+                (delete-duplicates recorder-event-fields))))
+
+%% -- contexts --------------------------------------------------------------
+
+#(define (recorder-context-ref ctx)
+   (if (ly:context? ctx)
+       `((n . ,(recorder-context-number ctx))
+         (type . ,(ly:context-name ctx))
+         (id . ,(ly:context-id ctx)))
+       #f))
+
+%% The Staff-like context a context is in. NullVoice aliases Staff, so
+%% ly:context-find would return the NullVoice itself; walk up by name instead.
+#(define recorder-staff-types '(Staff RhythmicStaff TabStaff DrumStaff))
+#(define (recorder-staff-of ctx)
+   (let loop ((c ctx))
+     (cond ((not (ly:context? c)) #f)
+           ((memq (ly:context-name c) recorder-staff-types) c)
+           (else (loop (ly:context-parent c))))))
+
+#(define (recorder-where ctx)
+   (let ((staff (recorder-staff-of ctx))
+         (score (ly:context-find ctx 'Score)))
+     `((moment . ,(recorder-moment (ly:context-current-moment ctx)))
+       (bar . ,(and score (ly:context-property score 'currentBarNumber #f)))
+       (pos . ,(and score (recorder-moment (ly:context-property score 'measurePosition #f))))
+       (ctx . ,(recorder-context-number ctx))
+       (staff . ,(and staff (recorder-context-number staff))))))
+
+%% Properties recorded when they change in the context that sets them.
+#(define recorder-watched-properties
+   '(timeSignature measureLength keyAlterations tonic clefGlyph
+     clefPosition clefTransposition middleCPosition instrumentName
+     shortInstrumentName instrumentTransposition associatedVoice
+     associatedVoiceContext associatedVoiceType stanza repeatCommands
+     whichBar ignoreMelismata melismaBusy melismaBusyProperties
+     voiceStemDirection stemDirection))
+
+#(define (recorder-property-value v)
+   (cond ((ly:pitch? v) (recorder-pitch v))
+         ((ly:moment? v) (recorder-moment v))
+         ((ly:context? v) (recorder-context-ref v))
+         ((markup? v) (recorder-text v))
+         ((and (pair? v) (number? (car v)) (number? (cdr v))) (list (car v) (cdr v)))
+         ((and (pair? v) (not (list? v))) (list (car v) (cdr v)))
+         ((procedure? v) "<procedure>")
+         (else v)))
+
+%% events heard this timestep: event -> (depth . record), and their order
+#(define recorder-pending (make-hash-table))
+#(define recorder-pending-order '())
+
+#(define (recorder-depth ctx)
+   (let loop ((c ctx) (n 0))
+     (let ((parent (ly:context-parent c)))
+       (if (ly:context? parent) (loop parent (1+ n)) n))))
+
+#(define (recorder-event-record event context)
+   (append `((rec . event)
+             (kind . ,(car (ly:event-property event 'class)))
+             (props . ,(recorder-event-props event))
+             (origin . ,(recorder-origin (ly:event-property event 'origin #f)))
+             (flag-stroke . ,(let ((f (assq-ref (ly:context-grob-definition context 'Flag) 'stroke-style)))
+                               (and (string? f) f))))
+           (recorder-where context)))
+
+#(define (recorder-flush!)
+   (for-each (lambda (event) (recorder-write! (recorder-event-record event (cdr (hashq-ref recorder-pending event)))))
+             (reverse recorder-pending-order))
+   (hash-clear! recorder-pending)
+   (set! recorder-pending-order '()))
+
+#(define (make-event-recorder context)
+   (let ((seen '()))
+     (define (check-properties)
+       (for-each
+        (lambda (sym)
+          (if (eq? (ly:context-property-where-defined context sym) context)
+              (let* ((v (ly:context-property context sym))
+                     (old (assq sym seen)))
+                (if (or (not old) (not (equal? (cdr old) v)))
+                    (begin
+                      (set! seen (assq-set! seen sym v))
+                      (recorder-write!
+                       (append `((rec . property) (name . ,sym)
+                                 (value . ,(recorder-property-value v)))
+                               (recorder-where context))))))))
+        recorder-watched-properties))
+     (make-engraver
+      ((initialize engraver)
+       (recorder-write!
+        (append `((rec . context-start)
+                  (context . ,(recorder-context-ref context))
+                  (parent . ,(recorder-context-ref (ly:context-parent context))))
+                (recorder-where context))))
+      (listeners
+       ((music-event engraver event)
+        ;; An event reaches its own context and every enclosing one. It is
+        ;; recorded once, in the deepest context that heard it, when the
+        ;; timestep ends.
+        (let ((held (hashq-ref recorder-pending event))
+              (depth (recorder-depth context)))
+          (if (not held) (set! recorder-pending-order (cons event recorder-pending-order)))
+          (if (or (not held) (> depth (car held)))
+              (hashq-set! recorder-pending event (cons depth context))))))
+      ((stop-translation-timestep engraver)
+       (if (eq? (ly:context-name context) 'Score) (recorder-flush!)))
+      ((process-music engraver) (check-properties))
+      ((finalize engraver)
+       (recorder-write!
+        (append `((rec . context-end) (context . ,(recorder-context-ref context)))
+                (recorder-where context)))))))
+
+#(define recorder-context-types
+   '(Score StaffGroup ChoirStaff GrandStaff PianoStaff Staff RhythmicStaff
+     TabStaff DrumStaff Voice NullVoice CueVoice TabVoice DrumVoice Lyrics
+     FiguredBass ChordNames Dynamics))
+
+%% Add the recorder to every listed context in the default layout. Contexts
+%% that a score defines from these (\context { \Voice \name "Upper" ... })
+%% inherit it.
+\layout {
+  \context { \Score \consists #make-event-recorder }
+  \context { \StaffGroup \consists #make-event-recorder }
+  \context { \ChoirStaff \consists #make-event-recorder }
+  \context { \GrandStaff \consists #make-event-recorder }
+  \context { \PianoStaff \consists #make-event-recorder }
+  \context { \Staff \consists #make-event-recorder }
+  \context { \RhythmicStaff \consists #make-event-recorder }
+  \context { \TabStaff \consists #make-event-recorder }
+  \context { \DrumStaff \consists #make-event-recorder }
+  \context { \Voice \consists #make-event-recorder }
+  \context { \NullVoice \consists #make-event-recorder }
+  \context { \CueVoice \consists #make-event-recorder }
+  \context { \TabVoice \consists #make-event-recorder }
+  \context { \DrumVoice \consists #make-event-recorder }
+  \context { \Lyrics \consists #make-event-recorder }
+  \context { \FiguredBass \consists #make-event-recorder }
+  \context { \ChordNames \consists #make-event-recorder }
+  \context { \Dynamics \consists #make-event-recorder }
+}
+
+%% -- running the translation only --------------------------------------------
+%%
+%% The including file sets this as the book handler. For each score of each
+%% book and bookpart it writes a `score-start` record, an inventory of the
+%% source items in the score's music before translation (`tree`), and then runs
+%% only the translation step, with the score's own layout or the default one.
+%% Nothing is laid out or printed.
+
+#(define recorder-inventory-kinds
+   '(NoteEvent RestEvent MultiMeasureRestEvent LyricEvent BassFigureEvent))
+
+#(define (recorder-inventory music)
+   (let ((items '()))
+     (let walk ((m music))
+       (if (ly:music? m)
+           (begin
+             (if (memq (ly:music-property m 'name) recorder-inventory-kinds)
+                 (set! items (cons `((kind . ,(ly:music-property m 'name))
+                                     (origin . ,(recorder-origin (ly:music-property m 'origin #f))))
+                                   items)))
+             (walk (ly:music-property m 'element #f))
+             (for-each walk (ly:music-property m 'elements '())))))
+     (reverse items)))
+
+#(define recorder-score-count 0)
+
+#(define (recorder-layout-of score)
+   (let ((own (filter (lambda (od) (ly:output-def-lookup od 'is-layout #f))
+                      (ly:score-output-defs score))))
+     (if (pair? own) (car own) (ly:parser-lookup '$defaultlayout))))
+
+#(define (recorder-run-score! score book-index)
+   (set! recorder-score-count (1+ recorder-score-count))
+   (let ((music (ly:score-music score)))
+     (recorder-write!
+      `((rec . score-start) (score . ,recorder-score-count) (book . ,book-index)
+        (outputs . ,(map (lambda (od) (if (ly:output-def-lookup od 'is-layout #f) 'layout 'other))
+                         (ly:score-output-defs score)))))
+     (recorder-write! `((rec . tree) (score . ,recorder-score-count) (items . ,(recorder-inventory music))))
+     (ly:run-translator music (recorder-layout-of score))
+     (recorder-flush!)
+     (recorder-write! `((rec . score-end) (score . ,recorder-score-count)))))
+
+#(define recorder-book-count 0)
+
+#(define (recorder-run-book! book)
+   (set! recorder-book-count (1+ recorder-book-count))
+   (let ((index recorder-book-count))
+     (let walk ((b book))
+       (for-each walk (reverse (ly:book-book-parts b)))
+       (for-each (lambda (s) (recorder-run-score! s index)) (reverse (ly:book-scores b))))))
+
+#(define (recorder-book-handler book)
+   (recorder-run-book! book)
+   (force-output recorder-port))
