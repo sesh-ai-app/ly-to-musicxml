@@ -13,17 +13,26 @@ from .musicxml_writer import write_score
 class ConversionResult:
     written_files: list[Path]
     warnings: list[str] = field(default_factory=list)
+    lilypond_version: str | None = None
 
 
 def convert_file(
     input_path: str | Path,
     output_path: str | Path | None = None,
     lilypond_bin: str | Path | None = None,
+    *,
+    xml_export: str | Path | None = None,
+    expect_lilypond_version: str | None = None,
 ) -> ConversionResult:
     input_file = Path(input_path).resolve()
     primary_output = Path(output_path).resolve() if output_path else input_file.with_suffix(".musicxml")
 
-    extraction = extract_lily_xml(input_file, lilypond_bin=lilypond_bin)
+    extraction = extract_lily_xml(
+        input_file,
+        lilypond_bin=lilypond_bin,
+        xml_export=xml_export,
+        expect_lilypond_version=expect_lilypond_version,
+    )
     parsed = parse_lily_xml(extraction.lily_xml_text, input_file)
 
     warnings = list(extraction.warnings)
@@ -56,7 +65,7 @@ def convert_file(
         write_score(score, target_path)
         written_files.append(target_path)
 
-    return ConversionResult(written_files=written_files, warnings=warnings)
+    return ConversionResult(written_files=written_files, warnings=warnings, lilypond_version=extraction.lilypond_version)
 
 
 def _additional_output_path(primary_output: Path, book_index: int, score_index: int) -> Path:

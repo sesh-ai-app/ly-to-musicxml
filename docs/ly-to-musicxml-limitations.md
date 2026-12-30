@@ -58,7 +58,11 @@ Known limits:
 
 Runs LilyPond in a wrapper-driven extraction mode that resolves includes and Scheme before translation. It warns when Scheme syntax is present because the output reflects one runtime evaluation.
 
-The current extraction path is independent of the legacy `python-ly` init hook used in earlier experiments.
+LilyPond is found from `--lilypond-bin`, `LY_TO_MUSICXML_LILYPOND_BIN` or `PATH`, with no machine-specific default, and its version is read from `lilypond --version`. The wrapper declares that version.
+
+Known limits:
+
+- Extraction still loads python-ly's `xml-export.ily` (GPL), which the wheel does not contain. It is found from `--xml-export`, `LY_TO_MUSICXML_XML_EXPORT` or a checkout of this repository.
 
 ## src/ly_to_musicxml/lily_xml.py
 
@@ -89,7 +93,7 @@ Known limits:
 
 ## python-ly/ly/xml/xml-export-init.ly
 
-Patched for LilyPond 2.26 compatibility during this prompt. The converter no longer depends on this file at runtime because it uses its own wrapper-based extraction path, but the compatibility fixes were retained because the original init script was broken on the installed LilyPond.
+Patched for LilyPond 2.26 compatibility. The converter does not use this init file. It does use the neighboring `python-ly/ly/xml/xml-export.ily` at run time (see `lilypond.py` above).
 
 ## tests/fixtures/minimal.ly
 

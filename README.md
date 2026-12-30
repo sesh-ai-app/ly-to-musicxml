@@ -22,7 +22,7 @@ Run a conversion:
 ly-to-musicxml "input.ly" -o "output.musicxml"
 ```
 
-If LilyPond is not on the expected path, pass it explicitly:
+If LilyPond is not on `PATH`, pass it explicitly:
 
 ```powershell
 ly-to-musicxml "input.ly" -o "output.musicxml" --lilypond-bin "C:\path\to\lilypond.exe"
@@ -33,7 +33,8 @@ Installing with `pip` only installs the Python package and CLI. LilyPond remains
 ## Requirements
 
 - Python 3.10 or newer
-- A working LilyPond installation available either through `--lilypond-bin`, `LY_TO_MUSICXML_LILYPOND_BIN`, or the default configured path
+- A working LilyPond installation available through `--lilypond-bin`, `LY_TO_MUSICXML_LILYPOND_BIN`, or `lilypond` on `PATH`. The tests run against LilyPond 2.27.6
+- python-ly's `xml-export.ily`, which is not in the wheel (see Licensing). From a checkout of this repository it is found automatically; otherwise pass `--xml-export` or set `LY_TO_MUSICXML_XML_EXPORT`
 
 The converter executes LilyPond during every run, so a missing or incompatible LilyPond install is the most common setup problem.
 
@@ -98,8 +99,19 @@ The converter looks for LilyPond in this order:
 
 1. `--lilypond-bin`
 2. `LY_TO_MUSICXML_LILYPOND_BIN`
-3. The reference path from the project brief:
-	`C:\Users\kkris\Documents\lilypond-2.26.0-mingw-x86_64\lilypond-2.26.0\bin\lilypond.exe`
+3. `lilypond` on `PATH`
+
+There is no built-in default path. `--expect-lilypond-version 2.27.6` makes the run fail unless LilyPond reports exactly that version. The extraction wrapper declares the version of the LilyPond that runs it.
+
+## python-ly Export Helper
+
+The converter loads python-ly's `xml-export.ily` into LilyPond. It looks for it in this order:
+
+1. `--xml-export`
+2. `LY_TO_MUSICXML_XML_EXPORT`
+3. `python-ly/ly/xml/xml-export.ily` in a checkout of this repository
+
+This dependency is temporary: a later change replaces it with the converter's own event recorder (`src/ly_to_musicxml/lily/record-events.ily`).
 
 Example:
 
@@ -201,3 +213,17 @@ py -3.13 -m venv .testpypi-venv
 .\.testpypi-venv\Scripts\python.exe -m pip install --index-url https://test.pypi.org/simple/ --extra-index-url https://pypi.org/simple ly-to-musicxml
 .\.testpypi-venv\Scripts\ly-to-musicxml.exe "Shostakovich-String-Quartet-8.ly" -o "testpypi-smoke.musicxml" --lilypond-bin "C:\Users\kkris\Documents\lilypond-2.26.0-mingw-x86_64\lilypond-2.26.0\bin\lilypond.exe"
 ```
+## Licensing
+
+The `ly_to_musicxml` package and its wheel are MIT (`LICENSE`). The wheel contains only `src/ly_to_musicxml`, including the MIT event recorder `lily/record-events.ily`.
+
+This repository also contains third-party files that are **not** MIT and are not in the wheel:
+
+| Path | What | License |
+|---|---|---|
+| `lilypond/` | A copy of the LilyPond 2.27.1 source tree, for reference | GPL-3.0-or-later (`lilypond/COPYING`) |
+| `python-ly/` | python-ly, including the Export Helper `ly/xml/xml-export.ily` | GPL (`python-ly/README.rst`, `python-ly/LICENSES/`) |
+| `musicxml/` | MusicXML schema and samples | See the files in `musicxml/` |
+| `Shostakovich-String-Quartet-8*`, `movement-*.ly` | Example score | See `License for Shostakovitch String Quartet 8 LilyPond Files` |
+
+LilyPond and the Export Helper only ever run as a separate LilyPond process; the converter never imports them.

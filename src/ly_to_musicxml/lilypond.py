@@ -4,6 +4,7 @@ from dataclasses import dataclass
 from pathlib import Path
 import os
 import re
+import shutil
 import subprocess
 import tempfile
 import textwrap
@@ -11,12 +12,15 @@ import xml.etree.ElementTree as etree
 
 
 LILYPOND_BIN_ENV = "LY_TO_MUSICXML_LILYPOND_BIN"
-DEFAULT_LILYPOND_BIN = Path(
-    r"C:\Users\kkris\Documents\lilypond-2.26.0-mingw-x86_64\lilypond-2.26.0\bin\lilypond.exe"
-)
+XML_EXPORT_ENV = "LY_TO_MUSICXML_XML_EXPORT"
+EXPORT_HELPER_RELATIVE = Path("python-ly") / "ly" / "xml" / "xml-export.ily"
 
 
 class LilyPondError(RuntimeError):
+    pass
+
+
+class LilyPondVersionError(LilyPondError):
     pass
 
 
@@ -28,36 +32,83 @@ class ExtractionResult:
     command: tuple[str, ...]
     input_path: Path
     contains_scheme: bool
+    lilypond_path: Path
+    lilypond_version: str
 
 
 def resolve_lilypond_binary(explicit_path: str | Path | None = None) -> Path:
-    candidates: list[Path] = []
-    if explicit_path:
-        candidates.append(Path(explicit_path))
-    env_path = os.environ.get(LILYPOND_BIN_ENV)
-    if env_path:
-        candidates.append(Path(env_path))
-    candidates.append(DEFAULT_LILYPOND_BIN)
+    """Find LilyPond from, in order: the explicit path, ``LY_TO_MUSICXML_LILYPOND_BIN``,
+    then ``lilypond`` on ``PATH``. There is no machine-specific default."""
 
-    for candidate in candidates:
-        expanded = candidate.expanduser()
-        if expanded.exists():
-            return expanded.resolve()
-
-    attempted = "\n".join(str(path) for path in candidates)
+    checked: list[str] = []
+    for label, value in (("--lilypond-bin", explicit_path), (LILYPOND_BIN_ENV, os.environ.get(LILYPOND_BIN_ENV))):
+        if value:
+            candidate = Path(value).expanduser()
+            if candidate.exists():
+                return candidate.resolve()
+            checked.append(f"{label}: {candidate} (not found)")
+    on_path = shutil.which("lilypond")
+    if on_path:
+        return Path(on_path).resolve()
+    checked.append("PATH: no lilypond executable")
     raise LilyPondError(
-        "Unable to locate a LilyPond binary. Set LY_TO_MUSICXML_LILYPOND_BIN or pass --lilypond-bin.\n"
-        f"Checked:\n{attempted}"
+        "Unable to locate a LilyPond binary. Pass --lilypond-bin, set LY_TO_MUSICXML_LILYPOND_BIN, or put lilypond on PATH.\n"
+        "Checked:\n" + "\n".join(checked)
     )
 
 
-def extract_lily_xml(input_path: str | Path, lilypond_bin: str | Path | None = None) -> ExtractionResult:
+def lilypond_version(lilypond_path: str | Path) -> str:
+    """The version LilyPond reports, for example ``2.27.6``."""
+
+    completed = subprocess.run([str(lilypond_path), "--version"], capture_output=True, text=True, check=False)
+    match = re.search(r"GNU LilyPond (\d+\.\d+\.\d+)", completed.stdout)
+    if completed.returncode != 0 or not match:
+        raise LilyPondError(f"Could not read the version of {lilypond_path}:\n{(completed.stdout + completed.stderr).strip()}")
+    return match.group(1)
+
+
+def check_lilypond_version(actual: str, expected: str | None) -> None:
+    if expected is not None and actual != expected:
+        raise LilyPondVersionError(f"LilyPond {actual} was found, but {expected} was expected (--expect-lilypond-version).")
+
+
+def resolve_xml_export(explicit_path: str | Path | None = None) -> Path:
+    """Find python-ly's ``xml-export.ily`` (GPL; it runs only inside LilyPond) from, in
+    order: the explicit path, ``LY_TO_MUSICXML_XML_EXPORT``, then a checkout of this
+    repository. The wheel does not contain it."""
+
+    checked: list[str] = []
+    for label, value in (("--xml-export", explicit_path), (XML_EXPORT_ENV, os.environ.get(XML_EXPORT_ENV))):
+        if value:
+            candidate = Path(value).expanduser()
+            if candidate.is_file():
+                return candidate.resolve()
+            checked.append(f"{label}: {candidate} (not found)")
+    checkout = Path(__file__).resolve().parents[2] / EXPORT_HELPER_RELATIVE
+    if checkout.is_file():
+        return checkout
+    checked.append(f"repository checkout: {checkout} (not found)")
+    raise LilyPondError(
+        "Unable to locate python-ly's xml-export.ily. Pass --xml-export or set LY_TO_MUSICXML_XML_EXPORT.\n"
+        "Checked:\n" + "\n".join(checked)
+    )
+
+
+def extract_lily_xml(
+    input_path: str | Path,
+    lilypond_bin: str | Path | None = None,
+    *,
+    xml_export: str | Path | None = None,
+    expect_lilypond_version: str | None = None,
+) -> ExtractionResult:
     score_path = Path(input_path).expanduser().resolve()
     if not score_path.exists():
         raise LilyPondError(f"Input file does not exist: {score_path}")
 
     lilypond_path = resolve_lilypond_binary(lilypond_bin)
-    xml_export_path = _resolve_xml_export_path(score_path)
+    version = lilypond_version(lilypond_path)
+    check_lilypond_version(version, expect_lilypond_version)
+    xml_export_path = resolve_xml_export(xml_export)
     contains_scheme = _score_contains_scheme(score_path)
 
     with tempfile.TemporaryDirectory(prefix="ly-to-musicxml-") as temp_dir_str:
@@ -65,7 +116,7 @@ def extract_lily_xml(input_path: str | Path, lilypond_bin: str | Path | None = N
         output_path = temp_dir / "compiled-score.xml"
         wrapper_path = temp_dir / "extract-wrapper.ly"
         wrapper_path.write_text(
-            _build_wrapper_source(score_path, output_path, xml_export_path),
+            _build_wrapper_source(score_path, output_path, xml_export_path, version),
             encoding="utf-8",
         )
 
@@ -111,28 +162,18 @@ def extract_lily_xml(input_path: str | Path, lilypond_bin: str | Path | None = N
         command=command,
         input_path=score_path,
         contains_scheme=contains_scheme,
+        lilypond_path=lilypond_path,
+        lilypond_version=version,
     )
 
 
-def _resolve_xml_export_path(score_path: Path) -> Path:
-    repo_root = score_path.parent
-    while repo_root != repo_root.parent:
-        candidate = repo_root / "python-ly" / "ly" / "xml" / "xml-export.ily"
-        if candidate.exists():
-            return candidate.resolve()
-        repo_root = repo_root.parent
-    raise LilyPondError(
-        f"Unable to locate python-ly XML export script relative to {score_path}."
-    )
-
-
-def _build_wrapper_source(score_path: Path, output_path: Path, xml_export_path: Path) -> str:
+def _build_wrapper_source(score_path: Path, output_path: Path, xml_export_path: Path, version: str) -> str:
     score_literal = _scheme_path_literal(score_path)
     output_literal = _scheme_path_literal(output_path)
     xml_export_literal = _scheme_path_literal(xml_export_path)
     return textwrap.dedent(
         f"""\
-        \\version "2.26.0"
+        \\version "{version}"
 
         #(define old-option-relative-includes (ly:get-option 'relative-includes))
         #(ly:set-option 'relative-includes #t)
