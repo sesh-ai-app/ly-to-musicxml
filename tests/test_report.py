@@ -72,22 +72,22 @@ def test_clean_score_has_no_dropped_music(lilypond, fixtures, tmp_path):
     assert report["outputs"][0]["parts"][0]["voices"] == [{"staff": 1, "found": 1, "written": 1}]
 
 
-def test_unsupported_construct_is_reported_with_counts_and_line(lilypond, fixtures, tmp_path):
+def test_volta_notes_are_written_once_with_a_warning(lilypond, fixtures, tmp_path):
+    """Volta repeats are written once (repeat notation comes in F10); nothing is dropped."""
+
     fixture = fixtures / "report" / "volta.ly"
-    status, report = run(fixture, tmp_path, "--lilypond-bin", str(lilypond))
+    status, report = run(fixture, tmp_path, "--strict", "--lilypond-bin", str(lilypond))
     assert status == cli.EXIT_OK
-    assert report["status"] == "converted-with-drops"
-    [item] = report["dropped"]
-    assert item["kind"] == "unsupported-node"
-    assert item["node"] == "VoltaRepeatedMusic"
-    assert item["counts"] == {"notes": 2, "rests": 0, "syllables": 0, "figures": 0}
-    assert item["origin"]["file"] == str(fixture.resolve())
-    assert item["origin"]["line"] == 5
-    assert (item["book"], item["score"], item["part"], item["measure"]) == (1, 1, "P1", 1)
+    assert report["dropped"] == []
+    [warning] = [w for w in report["warnings"] if w["kind"] == "unsupported-node"]
+    assert "Volta" in warning["message"]
+    assert warning["origin"]["file"] == str(fixture.resolve())
+    assert warning["origin"]["line"] == 5
+    assert (warning["book"], warning["score"], warning["part"], warning["measure"]) == (1, 1, "P1", 1)
 
 
 def test_strict_exits_3_and_still_writes_the_report(lilypond, fixtures, tmp_path):
-    status, report = run(fixtures / "report" / "volta.ly", tmp_path, "--strict", "--lilypond-bin", str(lilypond))
+    status, report = run(fixtures / "report" / "two-voices.ly", tmp_path, "--strict", "--lilypond-bin", str(lilypond))
     assert status == cli.EXIT_DROPPED
     assert report["status"] == "converted-with-drops"
     assert (tmp_path / "out.musicxml").exists()
@@ -107,14 +107,21 @@ def test_lyrics_outside_the_staff_are_reported(lilypond, fixtures, tmp_path):
     assert {d["kind"] for d in report["dropped"]} == {"outside-staff"}
 
 
-def test_partcombine_is_reported_as_its_own_kind(lilypond, fixtures, tmp_path):
+def test_partcombine_chords_are_written_in_full(lilypond, fixtures, tmp_path):
+    """When the part combiner merges both parts into chords, every note is written."""
+
     _, report = run(fixtures / "report" / "partcombine.ly", tmp_path, "--lilypond-bin", str(lilypond))
-    kinds = [d["kind"] for d in report["dropped"]]
-    assert "partcombine" in kinds
+    assert report["dropped"] == []
+
+
+def test_partcombine_split_voices_are_reported_as_partcombine(lilypond, fixtures, tmp_path):
+    _, report = run(fixtures / "report" / "partcombine-split.ly", tmp_path, "--lilypond-bin", str(lilypond))
+    kinds = {d["kind"] for d in report["dropped"]}
+    assert kinds == {"partcombine"}
     assert dropped_notes(report) > 0
 
 
-@pytest.mark.parametrize("name", ["volta", "two-voices", "lyrics", "partcombine"])
+@pytest.mark.parametrize("name", ["volta", "two-voices", "lyrics", "partcombine", "partcombine-split"])
 def test_every_source_item_is_written_or_reported(lilypond, fixtures, tmp_path, name):
     """No silent loss: notes written plus notes reported equal the notes in the source."""
 
@@ -128,7 +135,7 @@ def test_every_source_item_is_written_or_reported(lilypond, fixtures, tmp_path, 
         for note in etree.parse(output["path"]).getroot().iter("note")
         if note.find("rest") is None and note.find("pitch") is not None
     )
-    source_notes = {"volta": 5, "two-voices": 4, "lyrics": 3, "partcombine": 6}[name]
+    source_notes = {"volta": 5, "two-voices": 4, "lyrics": 3, "partcombine": 6, "partcombine-split": 6}[name]
     assert written + dropped_notes(report) == source_notes
     assert not [d for d in report["dropped"] if d["kind"] == "other"]
 

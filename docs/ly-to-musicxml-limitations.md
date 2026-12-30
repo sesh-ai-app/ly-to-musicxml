@@ -11,7 +11,9 @@ Scope note: this audit covers the converter surface reviewed in this prompt, not
 | src/ly_to_musicxml/cli.py | audited | 2026-05-02 |
 | src/ly_to_musicxml/converter.py | audited | 2026-05-02 |
 | src/ly_to_musicxml/lilypond.py | audited | 2026-05-02 |
-| src/ly_to_musicxml/lily_xml.py | audited | 2026-05-02 |
+| src/ly_to_musicxml/events.py | audited | 2026-12-30 |
+| src/ly_to_musicxml/timeline.py | audited | 2026-12-30 |
+| src/ly_to_musicxml/lily/record-events.ily | audited | 2026-12-30 |
 | src/ly_to_musicxml/model.py | audited | 2026-04-30 |
 | src/ly_to_musicxml/report.py | audited | 2026-12-30 |
 | src/ly_to_musicxml/musicxml_writer.py | audited | 2026-05-02 |
@@ -57,30 +59,30 @@ Known limits:
 
 ## src/ly_to_musicxml/lilypond.py
 
-Runs LilyPond in a wrapper-driven extraction mode that resolves includes and Scheme before translation. It warns when Scheme syntax is present because the output reflects one runtime evaluation.
+Runs LilyPond with the event recorder (`lily/record-events.ily`). LilyPond resolves includes, variables, `\relative` and Scheme, then runs only its translation step; nothing is laid out or printed. It warns when Scheme syntax is present because the output reflects one runtime evaluation.
 
-LilyPond is found from `--lilypond-bin`, `LY_TO_MUSICXML_LILYPOND_BIN` or `PATH`, with no machine-specific default, and its version is read from `lilypond --version`. The wrapper declares that version.
+LilyPond is found from `--lilypond-bin`, `LY_TO_MUSICXML_LILYPOND_BIN` or `PATH`, with no machine-specific default, and its version is read from `lilypond --version`. The wrapper declares that version. Scores with no length are not translated.
 
-Known limits:
+## src/ly_to_musicxml/lily/record-events.ily
 
-- Extraction still loads python-ly's `xml-export.ily` (GPL), which the wheel does not contain. It is found from `--xml-export`, `LY_TO_MUSICXML_XML_EXPORT` or a checkout of this repository.
+The event recorder (MIT). It adds an engraver to every score, staff, voice, lyrics and figured-bass context and writes one JSON line per event, with its moment, bar, position in the bar, context and source location, plus the book and score headers and an inventory of the source's notes, rests, syllables and figures. Percent and tremolo repeats are unfolded before translation.
 
-## src/ly_to_musicxml/lily_xml.py
+## src/ly_to_musicxml/events.py and timeline.py
 
-Parses the compiler-resolved Lily XML into a measure-oriented intermediate representation. The current implementation is intentionally narrow around the runtime shapes observed in the provided scores.
+`events.py` reads the recorder's records. `timeline.py` builds parts, a measure grid and the written notes from them, and accounts for every note, rest, syllable and figure: each one is written, reported as Dropped_Music, or knowingly left out (`NullVoice` notes, which exist only to carry lyrics, and the silent rests the part combiner generates).
 
-Pitch accidentals are converted from LilyPond's internal alteration units to MusicXML semitone alter values before serialization.
-
-Ottava is mapped using MusicXML semantic direction rules: true pitches are preserved and the emitted `<octave-shift>` direction carries the printed 8va/8vb behavior expected by MusicXML consumers.
+Pitch accidentals are converted from LilyPond's internal alteration units to MusicXML semitone alter values. Ottava is written as true pitches plus a semantic `<octave-shift>` direction. Notes that cross a barline are split and tied. Clefs come from LilyPond's clef properties (`clefGlyph`, `clefPosition`, `clefTransposition`); key modes come from the key's tonic and accidentals.
 
 Known limits:
 
-- Simultaneous voice branches inside a single staff are warned and only the first time-advancing branch is kept. The dropped branches are reported as Dropped_Music (`voice-dropped`, or `partcombine` for `\partCombine`).
-- `\repeat volta`, and any other node the parser does not know, is skipped with its contents, and reported as Dropped_Music (`unsupported-node`) when it holds notes, rests, syllables or figures.
-- Lyrics, figured bass and anything else outside a staff context are not converted; they are reported as Dropped_Music (`outside-staff`).
-- `\change Staff` and `\autoChange` are ignored (`staff-change` warning); `\autoChange` cannot be told apart from `\change Staff` in the exported tree.
-- Nested tuplets are warned and only the innermost tuplet ratio is emitted.
-- Clef recovery still depends on a mixture of runtime property state and source-origin fallback rather than a full decode of every LilyPond clef-related runtime detail.
+- One voice per staff is written. Voices on the same staff that never sound together are written as that voice; a voice that sounds at the same time is reported as Dropped_Music (`voice-dropped`, or `partcombine` when the part combiner made it).
+- Each staff is its own part, also in a `PianoStaff`. `\change Staff` and `\autoChange` notes stay on their voice's own staff, with a `staff-change` or `autochange` warning.
+- Lyrics and figured bass are reported as Dropped_Music (`outside-staff`). Grace notes are reported as Dropped_Music (`unsupported-node`).
+- Volta repeats are written once, without repeat barlines or endings (warning). Percent and tremolo repeats are written unfolded (warning).
+- Nested tuplets get the product of their ratios as `time-modification`, but no tuplet notations.
+- Articulations other than accent, staccato, tenuto, portato, up-bow, down-bow and fermata are warned and not written.
+- When LilyPond itself drops source music (for example lyric syllables beyond the end of their melody), it is reported as Dropped_Music (`not-translated`), found by comparing the inventory with what was translated.
+- Measures are numbered 1, 2, 3 in order, with a pickup as an implicit measure 1.
 
 ## src/ly_to_musicxml/report.py
 
@@ -89,8 +91,7 @@ Builds the Conversion_Report (`--report`), described by `docs/conversion-report.
 Known limits:
 
 - `convertLy` is always `{"ran": false}` until `--convert-ly` exists.
-- Voice counts are per part with one staff, from the widest simultaneous section; multi-staff parts don't exist yet.
-- The safety net that compares source content with written and reported content cannot see losses smaller than the material an unfolded repeat adds.
+- Voice counts are per part with one staff: `found` is how many voices sound at once at most, `written` is 1.
 
 ## src/ly_to_musicxml/model.py
 
@@ -107,7 +108,7 @@ Known limits:
 
 ## python-ly/ly/xml/xml-export-init.ly
 
-Patched for LilyPond 2.26 compatibility. The converter does not use this init file. It does use the neighboring `python-ly/ly/xml/xml-export.ily` at run time (see `lilypond.py` above).
+Patched for LilyPond 2.26 compatibility. The converter does not use python-ly at run time.
 
 ## tests/fixtures/minimal.ly
 

@@ -70,12 +70,21 @@ class Note:
     breath_mark: bool = False
     tuplet_actual: int | None = None
     tuplet_normal: int | None = None
+    measure_rest: bool = False
 
 
 @dataclass(slots=True)
 class NoteGroupItem(MeasureItem):
     notes: list[Note]
     duration: Fraction
+
+
+@dataclass(slots=True)
+class ForwardItem(MeasureItem):
+    """Time in a voice where nothing is written (MusicXML ``forward``)."""
+
+    duration: Fraction
+    voice: int = 1
 
 
 @dataclass(slots=True)

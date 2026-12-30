@@ -1,24 +1,25 @@
-from .converter import ConversionResult, convert_file
-from .lily_xml import parse_lily_xml
+from .converter import ConversionError, ConversionResult, convert_file
+from .events import read_records
 from .lilypond import (
-    ExtractionResult,
     LilyPondError,
     LilyPondVersionError,
-    extract_lily_xml,
+    RecordingResult,
     lilypond_version,
+    record_events,
     resolve_lilypond_binary,
-    resolve_xml_export,
 )
+from .timeline import build_document
 
 __all__ = [
+    "ConversionError",
     "ConversionResult",
-    "ExtractionResult",
     "LilyPondError",
     "LilyPondVersionError",
+    "RecordingResult",
+    "build_document",
     "convert_file",
-    "extract_lily_xml",
-    "parse_lily_xml",
     "lilypond_version",
+    "read_records",
+    "record_events",
     "resolve_lilypond_binary",
-    "resolve_xml_export",
 ]

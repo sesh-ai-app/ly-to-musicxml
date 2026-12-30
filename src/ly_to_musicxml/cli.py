@@ -26,10 +26,6 @@ def build_parser() -> argparse.ArgumentParser:
         help="Path to the LilyPond executable. Overrides LY_TO_MUSICXML_LILYPOND_BIN; otherwise lilypond on PATH is used.",
     )
     parser.add_argument(
-        "--xml-export",
-        help="Path to python-ly's xml-export.ily. Overrides LY_TO_MUSICXML_XML_EXPORT.",
-    )
-    parser.add_argument(
         "--expect-lilypond-version",
         metavar="VERSION",
         help="Fail unless LilyPond reports exactly this version, for example 2.27.6.",
@@ -62,7 +58,6 @@ def main(argv: list[str] | None = None) -> int:
             input_path,
             output_path=args.output,
             lilypond_bin=args.lilypond_bin,
-            xml_export=args.xml_export,
             expect_lilypond_version=args.expect_lilypond_version,
         )
     except LilyPondError as exc:

@@ -30,6 +30,7 @@ ISSUE_KINDS = frozenset(
         "unsupported-attachment",
         "unsupported-barline",
         "outside-staff",
+        "not-translated",
         "voice-dropped",
         "partcombine",
         "autochange",

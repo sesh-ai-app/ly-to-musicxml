@@ -16,18 +16,15 @@ import pytest
 from ly_to_musicxml import cli
 from ly_to_musicxml.lilypond import (
     LILYPOND_BIN_ENV,
-    XML_EXPORT_ENV,
     LilyPondError,
     LilyPondVersionError,
     _build_wrapper_source,
     check_lilypond_version,
     lilypond_version,
     resolve_lilypond_binary,
-    resolve_xml_export,
 )
 
 ROOT = Path(__file__).resolve().parents[1]
-EXPORT_HELPER = ROOT / "python-ly" / "ly" / "xml" / "xml-export.ily"
 
 
 def fake_lilypond(directory: Path, version: str = "2.27.6", name: str = "lilypond") -> Path:
@@ -100,7 +97,7 @@ def test_unexpected_version_fails():
 
 
 def test_wrapper_declares_the_running_version(tmp_path):
-    source = _build_wrapper_source(tmp_path / "a.ly", tmp_path / "o.xml", tmp_path / "x.ily", "2.27.6")
+    source = _build_wrapper_source(tmp_path / "a.ly", tmp_path / "events.jsonl", "2.27.6")
     assert '\\version "2.27.6"' in source
     assert "2.26.0" not in source
 
@@ -114,22 +111,13 @@ def test_cli_fails_on_unexpected_version(tmp_path, capsys):
     assert "2.27.6 was expected" in capsys.readouterr().err
 
 
-# -- python-ly's export helper (1.2) -------------------------------------------
+# -- no GPL helper at run time (1.2) -------------------------------------------
 
 
-def test_xml_export_explicit_then_environment(tmp_path, monkeypatch):
-    explicit = tmp_path / "explicit.ily"
-    from_env = tmp_path / "env.ily"
-    explicit.write_text("% x", encoding="utf-8")
-    from_env.write_text("% y", encoding="utf-8")
-    monkeypatch.setenv(XML_EXPORT_ENV, str(from_env))
-    assert resolve_xml_export(explicit) == explicit.resolve()
-    assert resolve_xml_export() == from_env.resolve()
-
-
-def test_xml_export_falls_back_to_the_checkout(monkeypatch):
-    monkeypatch.delenv(XML_EXPORT_ENV, raising=False)
-    assert resolve_xml_export() == EXPORT_HELPER.resolve()
+def test_the_wrapper_loads_only_the_packaged_recorder(tmp_path):
+    source = _build_wrapper_source(tmp_path / "a.ly", tmp_path / "events.jsonl", "2.27.6")
+    assert "record-events.ily" in source
+    assert "xml-export" not in source and "python-ly" not in source
 
 
 # -- the wheel (1.1, 1.3) -----------------------------------------------------
@@ -163,7 +151,7 @@ def test_installed_wheel_converts_a_score_outside_the_checkout(wheel, lilypond, 
     work.mkdir()
     score = work / "minimal.ly"
     shutil.copy(fixtures / "minimal.ly", score)
-    env = {**os.environ, LILYPOND_BIN_ENV: str(lilypond), XML_EXPORT_ENV: str(EXPORT_HELPER)}
+    env = {**os.environ, LILYPOND_BIN_ENV: str(lilypond)}
     env.pop("PYTHONPATH", None)
     done = subprocess.run(
         [str(python), "-m", "ly_to_musicxml", str(score), "-o", str(work / "out.musicxml")],
