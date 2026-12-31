@@ -94,6 +94,9 @@ class Note:
     stem: str | None = None
     staff: int | None = None
     lyrics: list[Lyric] = field(default_factory=list)
+    # (number, actual, normal) of each tuplet starting / numbers of those stopping here
+    tuplet_starts: list[tuple[int, int, int]] = field(default_factory=list)
+    tuplet_stops: list[int] = field(default_factory=list)
 
 
 @dataclass(slots=True)
