@@ -16,7 +16,9 @@ python -m ly_to_musicxml "input.ly" -o "output.musicxml"
 
 - `input.ly`: input LilyPond file
 - `-o`, `--output`: optional output MusicXML path
-- `--lilypond-bin`: optional explicit LilyPond executable path
+- `--lilypond-bin`: optional explicit LilyPond executable path. Otherwise `LY_TO_MUSICXML_LILYPOND_BIN`, then `lilypond` on `PATH`
+- `--xml-export`: optional path to python-ly's `xml-export.ily`. Otherwise `LY_TO_MUSICXML_XML_EXPORT`, then the copy in a checkout of this repository
+- `--expect-lilypond-version VERSION`: fail unless LilyPond reports exactly `VERSION` (for example `2.27.6`)
 
 ## Output behavior
 
