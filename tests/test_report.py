@@ -83,8 +83,8 @@ def test_volta_repeats_are_written_as_repeat_signs(lilypond, fixtures, tmp_path)
 
 
 def test_strict_exits_3_and_still_writes_the_report(lilypond, fixtures, tmp_path):
-    source = tmp_path / "grace.ly"
-    source.write_text('\\version "2.27.6"\n\\score { \\new Staff { \\grace d\'8 c\'1 } }\n', encoding="utf-8")
+    source = tmp_path / "figures.ly"
+    source.write_text('\\version "2.27.6"\n\\score { << \\new Staff { c\'1 } \\new FiguredBass \\figuremode { <6>4 } >> }\n\\score { \\new FiguredBass \\figuremode { <6>4 } }\n', encoding="utf-8")
     status, report = run(source, tmp_path, "--strict", "--lilypond-bin", str(lilypond))
     assert status == cli.EXIT_DROPPED
     assert report["status"] == "converted-with-drops"

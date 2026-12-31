@@ -97,6 +97,12 @@ class Note:
     # (number, actual, normal) of each tuplet starting / numbers of those stopping here
     tuplet_starts: list[tuple[int, int, int]] = field(default_factory=list)
     tuplet_stops: list[int] = field(default_factory=list)
+    # MusicXML ornament element names with their attributes, in order
+    ornaments: list[tuple[str, dict[str, str]]] = field(default_factory=list)
+    accidental_marks: list[str] = field(default_factory=list)
+    fermata_shape: str = "normal"
+    grace: bool = False
+    grace_slash: bool = False
 
 
 @dataclass(slots=True)

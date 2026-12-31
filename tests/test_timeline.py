@@ -42,7 +42,7 @@ def measure_items(root: etree.Element, part: int = 0) -> list[tuple[str, list[st
                     text = "r" + ("[m]" if el.find("rest").get("measure") == "yes" else "")
                 else:
                     text = el.findtext("pitch/step") + (el.findtext("pitch/alter") or "") + el.findtext("pitch/octave")
-                text += f":{el.findtext('duration')}"
+                text += f":{el.findtext('duration') or '-'}"
                 text += "".join(f"~{t.get('type')}" for t in el.findall("tie"))
                 if el.find("time-modification") is not None:
                     text += f"/{el.findtext('time-modification/actual-notes')}:{el.findtext('time-modification/normal-notes')}"
@@ -150,9 +150,9 @@ def test_directions_tuplets_and_barline(lilypond, tmp_path):
 
 def test_what_is_not_printed_is_reported_or_left_out(lilypond, tmp_path):
     root, report = convert(TIMELINE / "not-printed.ly", tmp_path, lilypond)
-    assert measure_items(root) == [("1", ["C4:1", "E4:1", "F4:1", "F4:1"])]  # NullVoice not written; percent unfolded
+    assert measure_items(root) == [("1", ["C4:1", "D4:-", "E4:1", "F4:1", "F4:1"])]  # NullVoice not written; percent unfolded
     dropped = {d["kind"]: d["counts"] for d in report["dropped"]}
-    assert dropped["unsupported-node"]["notes"] == 1  # the grace note
+    assert "unsupported-node" not in dropped  # the grace note is written
     assert dropped["not-translated"]["syllables"] == 1  # the syllable LilyPond dropped silently
     assert "outside-staff" not in dropped  # the NullVoice's lyrics are written on the voice's notes
     assert [t.text for t in root.iter("text")] == ["one", "two"]
