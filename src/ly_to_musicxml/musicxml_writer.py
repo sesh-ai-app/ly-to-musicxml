@@ -4,7 +4,7 @@ from fractions import Fraction
 from pathlib import Path
 import xml.etree.ElementTree as etree
 
-from .model import AttributesItem, BarlineItem, DirectionItem, MeasureItem, MetronomeMark, Note, NoteGroupItem, OctaveShift, Part, Pitch, Score
+from .model import AttributesItem, BarlineItem, DirectionItem, ForwardItem, MeasureItem, MetronomeMark, Note, NoteGroupItem, OctaveShift, Part, Pitch, Score
 
 
 def write_score(score: Score, output_path: str | Path) -> None:
@@ -128,6 +128,13 @@ def _append_measure_item(measure_elem: etree.Element, item: MeasureItem, divisio
         return
     if isinstance(item, NoteGroupItem):
         _append_note_group(measure_elem, item, divisions)
+        return
+    if isinstance(item, ForwardItem):
+        forward = etree.SubElement(measure_elem, "forward")
+        duration = etree.SubElement(forward, "duration")
+        duration.text = str(int(item.duration * 4 * divisions))
+        voice = etree.SubElement(forward, "voice")
+        voice.text = str(item.voice)
         return
     if isinstance(item, BarlineItem):
         return
@@ -262,7 +269,9 @@ def _append_note(measure_elem: etree.Element, note: Note, divisions: int, is_cho
         etree.SubElement(note_elem, "chord")
 
     if note.is_rest:
-        etree.SubElement(note_elem, "rest")
+        rest = etree.SubElement(note_elem, "rest")
+        if note.measure_rest:
+            rest.set("measure", "yes")
     else:
         _append_pitch(note_elem, note.pitch)
 

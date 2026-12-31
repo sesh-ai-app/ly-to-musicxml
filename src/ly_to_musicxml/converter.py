@@ -4,10 +4,10 @@ from dataclasses import dataclass, field
 from pathlib import Path
 import shutil
 
-from .lily_xml import parse_lily_xml
-from .lilypond import extract_lily_xml
+from .lilypond import record_events
 from .model import Issue
 from .musicxml_writer import write_score
+from .timeline import build_document
 from .report import OutputRecord, ReportData, ScoreIssues
 
 
@@ -32,16 +32,14 @@ def convert_file(
     output_path: str | Path | None = None,
     lilypond_bin: str | Path | None = None,
     *,
-    xml_export: str | Path | None = None,
     expect_lilypond_version: str | None = None,
 ) -> ConversionResult:
     input_file = Path(input_path).resolve()
     primary_output = Path(output_path).resolve() if output_path else input_file.with_suffix(".musicxml")
 
-    extraction = extract_lily_xml(
+    extraction = record_events(
         input_file,
         lilypond_bin=lilypond_bin,
-        xml_export=xml_export,
         expect_lilypond_version=expect_lilypond_version,
     )
     report = ReportData(
@@ -53,7 +51,7 @@ def convert_file(
         kind = "scheme" if line.startswith("Score contains embedded Scheme") else "lilypond-warning"
         report.general_issues.append(Issue(kind=kind, message=line))
 
-    parsed = parse_lily_xml(extraction.lily_xml_text, input_file)
+    parsed = build_document(extraction.books)
 
     warnings = list(extraction.warnings)
     warnings.extend(parsed.warnings)

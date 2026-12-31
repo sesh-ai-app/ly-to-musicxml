@@ -4,7 +4,7 @@ Compiler-assisted conversion from LilyPond `.ly` files to MusicXML 4.0.
 
 This project has been manually validated from the local source tree, from TestPyPI, and from a real PyPI install.
 
-Unlike similar software, this program can parse dynamic LilyPond. It runs LilyPond itself in a no-print extraction mode, lets LilyPond resolve `\include` files and embedded Scheme, exports LilyPond's internal music tree to XML, then translates that compiler-resolved XML into MusicXML. This makes this program more reliable than other implementations for converting when the input is not entirely static.
+Unlike similar software, this program can parse dynamic LilyPond. It runs LilyPond itself in a no-print extraction mode, lets LilyPond resolve `\include` files and embedded Scheme, records every event as LilyPond times the music, then writes MusicXML from those records. This makes this program more reliable than other implementations for converting when the input is not entirely static.
 
 An example conversion of Shostakovitch's 8th String Quartet is in this repository.
 
@@ -34,7 +34,6 @@ Installing with `pip` only installs the Python package and CLI. LilyPond remains
 
 - Python 3.10 or newer
 - A working LilyPond installation available through `--lilypond-bin`, `LY_TO_MUSICXML_LILYPOND_BIN`, or `lilypond` on `PATH`. The tests run against LilyPond 2.27.6
-- python-ly's `xml-export.ily`, which is not in the wheel (see Licensing). From a checkout of this repository it is found automatically; otherwise pass `--xml-export` or set `LY_TO_MUSICXML_XML_EXPORT`
 
 The converter executes LilyPond during every run, so a missing or incompatible LilyPond install is the most common setup problem.
 
@@ -80,7 +79,7 @@ If `-o` is omitted, the converter writes the first output file next to the input
 ## Approach
 
 This converter does not statically parse LilyPond source and it does not use PDF or optical music recognition.
-It runs LilyPond itself in a no-print extraction mode, lets LilyPond resolve `\include` files and embedded Scheme, exports LilyPond's internal music tree to XML, then translates that compiler-resolved XML into MusicXML.
+It runs LilyPond itself in a no-print extraction mode, lets LilyPond resolve `\include` files and embedded Scheme, records every note, rest and other event with its exact time, voice and staff as LilyPond translates the music, then writes MusicXML from those records. The converter never re-implements LilyPond's timing.
 
 That is the main difference between this project and most other LilyPond-to-MusicXML attempts. Many alternatives either:
 
@@ -102,31 +101,6 @@ The converter looks for LilyPond in this order:
 3. `lilypond` on `PATH`
 
 There is no built-in default path. `--expect-lilypond-version 2.27.6` makes the run fail unless LilyPond reports exactly that version. The extraction wrapper declares the version of the LilyPond that runs it.
-
-## python-ly Export Helper
-
-The converter loads python-ly's `xml-export.ily` into LilyPond. It looks for it in this order:
-
-1. `--xml-export`
-2. `LY_TO_MUSICXML_XML_EXPORT`
-3. `python-ly/ly/xml/xml-export.ily` in a checkout of this repository
-
-This dependency is temporary: a later change replaces it with the converter's own event recorder (`src/ly_to_musicxml/lily/record-events.ily`).
-
-Example:
-
-```powershell
-ly-to-musicxml "input.ly" -o "output.musicxml" --lilypond-bin "C:\path\to\lilypond.exe"
-```
-
-Or via environment variable:
-
-```powershell
-$env:LY_TO_MUSICXML_LILYPOND_BIN = "C:\path\to\lilypond.exe"
-ly-to-musicxml "input.ly" -o "output.musicxml"
-```
-
-This is usually the easiest way to make repeated CLI runs use the same LilyPond install.
 
 ## Multi-Score Inputs
 
@@ -222,8 +196,8 @@ This repository also contains third-party files that are **not** MIT and are not
 | Path | What | License |
 |---|---|---|
 | `lilypond/` | A copy of the LilyPond 2.27.1 source tree, for reference | GPL-3.0-or-later (`lilypond/COPYING`) |
-| `python-ly/` | python-ly, including the Export Helper `ly/xml/xml-export.ily` | GPL (`python-ly/README.rst`, `python-ly/LICENSES/`) |
+| `python-ly/` | python-ly, kept for reference; not used at run time | GPL (`python-ly/README.rst`, `python-ly/LICENSES/`) |
 | `musicxml/` | MusicXML schema and samples | See the files in `musicxml/` |
 | `Shostakovich-String-Quartet-8*`, `movement-*.ly` | Example score | See `License for Shostakovitch String Quartet 8 LilyPond Files` |
 
-LilyPond and the Export Helper only ever run as a separate LilyPond process; the converter never imports them.
+LilyPond only ever runs as a separate process; the converter never imports it.

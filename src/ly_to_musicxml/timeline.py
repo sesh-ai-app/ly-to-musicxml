@@ -1,0 +1,821 @@
+"""Build the converter's score model from the event recorder's records.
+
+LilyPond has already timed every event: each record carries its moment, its bar
+and position in the bar, and the context it happened in. This module groups the
+records into parts, a measure grid and one written voice per staff, and accounts
+for every note, rest, lyric syllable and bass figure: each one is written,
+reported as Dropped_Music, or knowingly not printed (``NullVoice`` notes).
+
+Scope of this version (lilypond-conversion task F5): one written voice per staff.
+Voice contexts on a staff that never sound at the same time are written as that
+one voice; a voice that overlaps it is reported as ``voice-dropped`` (or
+``partcombine``). Lyrics, figured bass and grace notes are reported as dropped.
+"""
+
+from __future__ import annotations
+
+from bisect import bisect_right
+from collections import defaultdict
+from dataclasses import dataclass, field
+from fractions import Fraction
+from math import gcd
+from typing import Any, Iterable
+
+from .events import BookRecords, Context, Record, ScoreRecords, fraction
+from .model import (
+    AttributesItem,
+    Book,
+    DirectionItem,
+    ForwardItem,
+    Issue,
+    Measure,
+    MeasureItem,
+    MetronomeMark,
+    Note,
+    NoteGroupItem,
+    OctaveShift,
+    ParsedDocument,
+    Part,
+    Pitch,
+    Score,
+    VoiceCount,
+)
+
+NOTE_STEPS = "CDEFGAB"
+NOTE_TYPE_NAMES = {
+    -3: "maxima", -2: "long", -1: "breve", 0: "whole", 1: "half", 2: "quarter", 3: "eighth",
+    4: "16th", 5: "32nd", 6: "64th", 7: "128th", 8: "256th", 9: "512th", 10: "1024th",
+}
+STANDARD_DYNAMICS = {
+    "p", "pp", "ppp", "pppp", "ppppp", "pppppp", "f", "ff", "fff", "ffff", "fffff", "ffffff",
+    "mp", "mf", "sf", "sfp", "sfpp", "fp", "rf", "rfz", "sfz", "sffz", "fz",
+}
+BARLINE_STYLES = {"|.": "light-heavy", "||": "light-light", ".|": "heavy-light", "|": "regular", ".": "heavy", "!": "dashed", ";": "dotted", "": "none"}
+ARTICULATIONS = {"accent", "staccato", "tenuto", "portato"}
+TECHNICALS = {"upbow", "downbow"}
+
+STAFF_TYPES = {"Staff", "RhythmicStaff", "TabStaff", "DrumStaff"}
+SINGLE_PART_GROUPS = {"PianoStaff", "GrandStaff"}
+CONTENT_KINDS = {
+    "note-event": "notes",
+    "rest-event": "rests",
+    "multi-measure-rest-event": "rests",
+    "lyric-event": "syllables",
+    "bass-figure-event": "figures",
+}
+SOUNDING = {"note-event", "rest-event", "multi-measure-rest-event"}
+# Events that carry nothing the MusicXML needs, or that are read elsewhere.
+QUIET_EVENTS = {
+    "bar-check-event", "beam-event", "beam-forbid-event", "beam-break-event", "skip-event",
+    "line-break-event", "page-break-event", "page-turn-event", "spacing-section-event",
+    "label-event", "apply-output-event", "layout-instruction-event", "reference-time-signature-event",
+    "time-signature-event", "partial-event", "measure-length-change-event", "part-combine-event",
+    "alternative-event", "volta-span-event", "volta-repeat-start-event", "volta-repeat-end-event",
+    "extender-event", "hyphen-event", "stanza-event", "completize-extender-event", "key-change-event",
+    "bar-event", "breathing-event", "tie-event", "slur-event", "articulation-event", "tempo-change-event",
+    "absolute-dynamic-event", "crescendo-event", "decrescendo-event", "text-script-event", "ottava-event",
+    "note-grouping-event", "tuplet-span-event",
+}
+ZERO = Fraction(0)
+
+
+def build_document(books: Iterable[BookRecords]) -> ParsedDocument:
+    parsed: list[Book] = []
+    warnings: list[str] = []
+    for book in books:
+        scores = []
+        for records in book.scores:
+            score = ScoreBuilder(records, book.header).build()
+            warnings.extend(score.warnings)
+            scores.append(score)
+        parsed.append(Book(index=book.number, header=_text_header(book.header), scores=scores))
+    return ParsedDocument(books=parsed, warnings=warnings)
+
+
+def _text_header(header: dict[str, Any]) -> dict[str, str]:
+    return {str(k): str(v) for k, v in header.items() if isinstance(v, (str, int, float)) and str(v).strip()}
+
+
+# -- measure grid ----------------------------------------------------------------
+
+
+@dataclass(slots=True)
+class Grid:
+    starts: list[Fraction]
+    end: Fraction
+    pickup: bool
+
+    def index(self, moment: Fraction) -> int:
+        return max(0, bisect_right(self.starts, moment) - 1)
+
+    def bounds(self, index: int) -> tuple[Fraction, Fraction]:
+        start = self.starts[index]
+        end = self.starts[index + 1] if index + 1 < len(self.starts) else max(self.end, start)
+        return start, end
+
+    def number(self, moment: Fraction) -> int:
+        return self.index(moment) + 1
+
+
+def _measure_lengths(records: ScoreRecords) -> list[tuple[Fraction, Fraction]]:
+    lengths = sorted(
+        (r.moment.main, fraction(r.props.get("value")))
+        for r in records.properties
+        if r.kind == "measureLength" and r.props.get("value") not in (None, [])
+    )
+    return lengths or [(ZERO, Fraction(1))]
+
+
+def build_grid(records: ScoreRecords, end: Fraction) -> Grid:
+    lengths = _measure_lengths(records)
+
+    def length_at(moment: Fraction) -> Fraction:
+        value = lengths[0][1]
+        for at, length in lengths:
+            if at <= moment:
+                value = length
+        return value if value > 0 else Fraction(1)
+
+    known = {ZERO}
+    pickup = False
+    for record in [*records.events, *records.properties]:
+        if record.pos.main < 0 and record.moment.main == 0:
+            pickup = True
+        start = record.moment.main - record.pos.main
+        if start >= 0:
+            known.add(start)
+    known = sorted(known)
+    starts: list[Fraction] = []
+    for i, start in enumerate(known):
+        starts.append(start)
+        limit = known[i + 1] if i + 1 < len(known) else end
+        t = start + length_at(start)
+        while t < limit:
+            starts.append(t)
+            t += length_at(t)
+    return Grid(starts=sorted(set(starts)), end=end, pickup=pickup)
+
+
+# -- durations ---------------------------------------------------------------------
+
+
+def _shape(length: Fraction) -> tuple[int, int] | None:
+    """(log, dots) of a plain note of ``length`` whole notes, or None."""
+
+    for log in range(-3, 11):
+        base = Fraction(1, 2**log) if log >= 0 else Fraction(2 ** -log)
+        value = base
+        for dots in range(0, 4):
+            if value == length:
+                return log, dots
+            value += base / 2 ** (dots + 1)
+    return None
+
+
+def _power(log: int) -> Fraction:
+    return Fraction(1, 2**log) if log >= 0 else Fraction(2 ** -log)
+
+
+def split_shapes(length: Fraction) -> list[tuple[Fraction, int, int]]:
+    """Plain note values (length, log, dots) that add up to ``length``, longest first."""
+
+    pieces: list[tuple[Fraction, int, int]] = []
+    remaining = length
+    while remaining > 0:
+        shape = _shape(remaining)
+        if shape is not None:
+            pieces.append((remaining, *shape))
+            break
+        log = -3
+        while log < 10 and _power(log) > remaining:
+            log += 1
+        if _power(log) > remaining:
+            pieces.append((remaining, 10, 0))
+            break
+        pieces.append((_power(log), log, 0))
+        remaining -= _power(log)
+    return pieces
+
+
+# -- helpers -----------------------------------------------------------------------
+
+
+def _pitch(props: dict[str, Any]) -> Pitch | None:
+    pitch = props.get("pitch")
+    if not isinstance(pitch, dict):
+        return None
+    return Pitch(
+        step=NOTE_STEPS[int(pitch["step"]) % 7],
+        octave=int(pitch["octave"]) + 4,
+        alter=fraction(pitch.get("alter")) * 2,
+    )
+
+
+def _key_fifths(pitch_alist: Any) -> int | None:
+    if not isinstance(pitch_alist, list):
+        return None
+    alters = [fraction(pair[1]) for pair in pitch_alist if isinstance(pair, list) and len(pair) == 2]
+    sharps = sum(1 for a in alters if a > 0)
+    flats = sum(1 for a in alters if a < 0)
+    if sharps and flats:
+        return None
+    return sharps if sharps else -flats
+
+
+TONIC_FIFTHS = {0: 0, 1: 2, 2: 4, 3: -1, 4: 1, 5: 3, 6: 5}
+MODES = {0: "major", 1: "mixolydian", 2: "dorian", 3: "minor", 4: "phrygian", 5: "locrian", -1: "lydian"}
+
+
+def _key_mode(tonic: Any, fifths: int | None) -> str | None:
+    if fifths is None or not isinstance(tonic, dict):
+        return None
+    major = TONIC_FIFTHS[int(tonic["step"]) % 7] + int(fraction(tonic.get("alter")) * 2) * 7
+    return MODES.get(major - fifths)
+
+
+def _clef(glyph: Any, position: Any, transposition: Any) -> tuple[str, int | None, int | None] | None:
+    sign = {"clefs.G": "G", "clefs.F": "F", "clefs.C": "C", "clefs.percussion": "percussion", "clefs.tab": "TAB",
+            "clefs.varC": "C", "clefs.tenorG": "G"}.get(glyph if isinstance(glyph, str) else "")
+    if sign is None:
+        return None
+    line = None
+    if sign in ("G", "F", "C"):
+        line = 3 + int(position) // 2 if isinstance(position, int) else {"G": 2, "F": 4, "C": 3}[sign]
+    octave = int(transposition) // 7 if isinstance(transposition, int) and transposition else None
+    return sign, line, octave
+
+
+def _text(value: Any) -> str | None:
+    if isinstance(value, str) and value.strip():
+        return value.strip()
+    return None
+
+
+def _counts(records: Iterable[Record]) -> dict[str, int]:
+    counts = {"notes": 0, "rests": 0, "syllables": 0, "figures": 0}
+    for record in records:
+        key = CONTENT_KINDS.get(record.kind)
+        if key:
+            counts[key] += 1
+    return counts
+
+
+def _lcm(a: int, b: int) -> int:
+    return a * b // gcd(a, b)
+
+
+# -- one score ---------------------------------------------------------------------
+
+
+@dataclass(slots=True)
+class Placed:
+    """An item placed at a moment; ``order`` sorts attributes, directions, notes."""
+
+    moment: Fraction
+    order: int
+    seq: int
+    item: MeasureItem
+
+
+@dataclass(slots=True)
+class StaffBuild:
+    number: int
+    context: Context
+    part_id: str
+    name: str | None = None
+    placed: list[Placed] = field(default_factory=list)
+    barlines: dict[Fraction, str] = field(default_factory=dict)
+    voices_found: int = 0
+    voices_written: int = 0
+
+
+class ScoreBuilder:
+    def __init__(self, records: ScoreRecords, book_header: dict[str, Any]) -> None:
+        self.r = records
+        self.header = {**_text_header(book_header), **_text_header(records.header)}
+        self.issues: list[Issue] = []
+        self.warnings: list[str] = []
+        self.status: dict[int, str] = {}
+        self.seq = 0
+        self.warned: set[tuple] = set()
+        self.markers = {item.kind for item in records.inventory}
+        content_end = max((e.moment.main + e.duration for e in records.events if e.kind in SOUNDING), default=ZERO)
+        self.grid = build_grid(records, max(records.end, content_end))
+        self.by_ctx: dict[int, list[Record]] = defaultdict(list)
+        for event in records.events:
+            if event.kind in ("rest-event", "multi-measure-rest-event") and event.duration == 0 and not event.origin:
+                # Generated by LilyPond (for example the part combiner silencing a
+                # voice), not written in the source: nothing to write or report.
+                self.status[event.index] = "ignored"
+                continue
+            self.by_ctx[event.ctx].append(event)
+
+    # -- reporting --
+
+    def issue(self, kind: str, message: str, records: list[Record] | None = None, part: str | None = None, dropped: bool = False) -> None:
+        first = records[0] if records else None
+        counts = _counts(records) if dropped and records else None
+        self.warnings.append(message)
+        self.issues.append(
+            Issue(
+                kind=kind,
+                message=message,
+                part=part,
+                measure=self.grid.number(first.moment.main) if first else None,
+                origin=first.origin if first else None,
+                node=first.kind if first else None,
+                counts=counts,
+            )
+        )
+        if dropped and records:
+            for record in records:
+                if record.kind in CONTENT_KINDS:
+                    self.status[record.index] = "dropped"
+
+    def warn_once(self, key: tuple, kind: str, message: str, records: list[Record] | None = None, part: str | None = None) -> None:
+        if key not in self.warned:
+            self.warned.add(key)
+            self.issue(kind, message, records, part)
+
+    def place(self, staff: StaffBuild, moment: Fraction, order: int, item: MeasureItem) -> None:
+        self.seq += 1
+        staff.placed.append(Placed(moment, order, self.seq, item))
+
+    # -- structure --
+
+    def staff_of(self, ctx_number: int) -> int | None:
+        ctx = self.r.contexts.get(ctx_number)
+        while ctx is not None:
+            if ctx.type in STAFF_TYPES:
+                return ctx.number
+            ctx = self.r.contexts.get(ctx.parent) if ctx.parent is not None else None
+        return None
+
+    def build(self) -> Score:
+        contexts = self.r.contexts
+        staves = [c for c in sorted(contexts.values(), key=lambda c: c.number) if c.type in STAFF_TYPES]
+        builds: dict[int, StaffBuild] = {}
+        for index, ctx in enumerate(staves, start=1):
+            builds[ctx.number] = StaffBuild(number=ctx.number, context=ctx, part_id=f"P{index}")
+
+        voices_by_staff: dict[int, list[int]] = defaultdict(list)
+        for number, events in sorted(self.by_ctx.items()):
+            ctx = contexts.get(number)
+            content = [e for e in events if e.kind in CONTENT_KINDS]
+            if ctx is None:
+                continue
+            if ctx.type == "NullVoice":
+                for e in content:
+                    self.status[e.index] = "ignored"
+                continue
+            home = self.staff_of(number)
+            is_voice = home is not None and number != home and any(e.kind in SOUNDING for e in content) and not any(
+                e.kind in ("lyric-event", "bass-figure-event") for e in content
+            )
+            if is_voice:
+                voices_by_staff[home].append(number)
+            elif content:
+                where = ctx.label
+                self.issue(
+                    "outside-staff",
+                    f"Content in {where} was not converted ({', '.join(f'{v} {k}' for k, v in _counts(content).items() if v)}).",
+                    content,
+                    dropped=True,
+                )
+
+        for staff_number, build in builds.items():
+            self.build_staff(build, voices_by_staff.get(staff_number, []))
+
+        self.account()
+
+        parts = []
+        for build in builds.values():
+            measures = self.measures_for(build)
+            if not measures:
+                continue
+            parts.append(
+                Part(
+                    identifier=build.part_id,
+                    name=build.name or build.part_id,
+                    measures=measures,
+                    voices=[VoiceCount(staff=1, found=build.voices_found, written=build.voices_written)],
+                )
+            )
+        return Score(
+            identifier=f"book{self.r.book:02d}-score{self.r.score_in_book:02d}",
+            header=self.header,
+            parts=parts,
+            warnings=self.warnings,
+            issues=self.issues,
+        )
+
+    # -- one staff --
+
+    def build_staff(self, staff: StaffBuild, voices: list[int]) -> None:
+        part = staff.part_id
+        staff_ctx = staff.number
+        sounding = {v: [e for e in self.by_ctx[v] if e.kind in SOUNDING] for v in voices}
+
+        # Voice layers: voices that never sound together share a layer (greedy, in creation order).
+        layers: list[list[tuple[Fraction, Fraction]]] = []
+        layer_of: dict[int, int] = {}
+        for v in voices:
+            spans = [(e.moment.main, e.moment.main + e.duration) for e in sounding[v] if not e.moment.is_grace and e.duration > 0]
+            for i, taken in enumerate(layers):
+                if not any(a < d and c < b for a, b in spans for c, d in taken):
+                    taken.extend(spans)
+                    layer_of[v] = i
+                    break
+            else:
+                layers.append(list(spans))
+                layer_of[v] = len(layers) - 1
+        staff.voices_found = len(layers)
+        staff.voices_written = 1 if layers else 0
+        kept = [v for v in voices if layer_of[v] == 0]
+        combined = any(e.kind == "part-combine-event" for c in self.contexts_in(staff_ctx) for e in self.by_ctx[c])
+        for v in voices:
+            if layer_of[v] != 0:
+                kind = "partcombine" if combined else "voice-dropped"
+                content = [e for e in self.by_ctx[v] if e.kind in CONTENT_KINDS]
+                self.issue(
+                    kind,
+                    f"{self.r.contexts[v].label} on {part} sounds at the same time as another voice; "
+                    f"only one voice per staff is written, so its {_counts(content)['notes']} notes were dropped.",
+                    content,
+                    part=part,
+                    dropped=True,
+                )
+
+        self.staff_attributes(staff)
+        dropped_voices = set(voices) - set(kept)
+        for c in self.contexts_in(staff_ctx):
+            if c in dropped_voices:
+                continue
+            for e in self.by_ctx[c]:
+                self.staff_event(staff, e)
+        self.write_voice(staff, kept)
+
+    def contexts_in(self, staff_ctx: int) -> list[int]:
+        return [n for n in self.by_ctx if n == staff_ctx or self.staff_of(n) == staff_ctx]
+
+    def staff_attributes(self, staff: StaffBuild) -> None:
+        props = [p for p in self.r.properties if p.ctx == staff.number or p.ctx not in self.r.contexts or self.r.contexts[p.ctx].type == "Score"]
+        props.sort(key=lambda p: (p.moment.main, p.index))
+        state: dict[str, Any] = {}
+        staff_defined: set[str] = set()
+        last_clef = None
+        last_time = None
+        moments = sorted({p.moment.main for p in props})
+        for moment in moments:
+            for p in props:
+                if p.moment.main != moment:
+                    continue
+                own = p.ctx == staff.number
+                if own:
+                    staff_defined.add(p.kind)
+                elif p.kind in staff_defined:
+                    continue
+                state[p.kind] = p.props.get("value")
+            clef = _clef(state.get("clefGlyph"), state.get("clefPosition"), state.get("clefTransposition"))
+            if clef is not None and clef != last_clef:
+                last_clef = clef
+                self.place(staff, moment, 0, AttributesItem(clef_sign=clef[0], clef_line=clef[1], clef_octave_change=clef[2]))
+            time = state.get("timeSignature")
+            if isinstance(time, list) and len(time) == 2 and all(isinstance(x, int) for x in time):
+                if time != last_time:
+                    last_time = time
+                    self.place(staff, moment, 0, AttributesItem(beats=time[0], beat_type=time[1]))
+            name = _text(state.get("instrumentName"))
+            if name and staff.name is None:
+                staff.name = name
+
+    def staff_event(self, staff: StaffBuild, e: Record) -> None:
+        """Key, barline and direction events in the staff's contexts."""
+
+        moment = e.moment.main
+        kind = e.kind
+        p = e.props
+        if kind == "key-change-event":
+            fifths = _key_fifths(p.get("pitch-alist"))
+            if fifths is None:
+                self.warn_once(("key", moment, staff.number), "other", f"A key in {staff.part_id} mixes sharps and flats and was not written.", [e], staff.part_id)
+                return
+            self.place(staff, moment, 0, AttributesItem(key_fifths=fifths, key_mode=_key_mode(p.get("tonic"), fifths)))
+        elif kind == "bar-event":
+            style = BARLINE_STYLES.get(str(p.get("bar-type")))
+            if style is None:
+                self.warn_once(("bar", p.get("bar-type")), "unsupported-barline", f"Unsupported barline style '{p.get('bar-type')}'.", [e], staff.part_id)
+            else:
+                staff.barlines[moment] = style
+        elif kind == "tempo-change-event":
+            self.place(staff, moment, 1, self.tempo(p))
+        elif kind == "absolute-dynamic-event":
+            text = _text(p.get("text"))
+            if text:
+                self.place(staff, moment, 1, DirectionItem(dynamics=[text]) if text in STANDARD_DYNAMICS else DirectionItem(words=text))
+        elif kind in ("crescendo-event", "decrescendo-event"):
+            start = fraction(p.get("span-direction")) == -1
+            wedge = ("crescendo" if kind == "crescendo-event" else "diminuendo") if start else "stop"
+            self.place(staff, moment, 1, DirectionItem(wedge=wedge))
+        elif kind == "text-script-event":
+            text = _text(p.get("text"))
+            if text:
+                direction = p.get("direction")
+                placement = None if not isinstance(direction, int) or direction == 0 else ("below" if direction < 0 else "above")
+                self.place(staff, moment, 1, DirectionItem(words=text, placement=placement))
+        elif kind == "ottava-event":
+            n = int(fraction(p.get("ottava-number")))
+            shift = OctaveShift("stop", 8) if n == 0 else OctaveShift("down" if n > 0 else "up", 8 * abs(n))
+            self.place(staff, moment, 1, DirectionItem(octave_shift=shift))
+        elif kind in ("volta-repeat-start-event",):
+            self.warn_once(("volta",), "unsupported-node", "Volta repeats are written once, without repeat barlines or endings.", [e], staff.part_id)
+        elif kind not in QUIET_EVENTS and kind not in CONTENT_KINDS:
+            self.warn_once(("event", kind), "unsupported-attachment", f"Event '{kind}' is not converted.", [e], staff.part_id)
+
+    @staticmethod
+    def tempo(p: dict[str, Any]) -> DirectionItem:
+        text = _text(p.get("text"))
+        unit = p.get("tempo-unit")
+        count = p.get("metronome-count")
+        metronome = None
+        if isinstance(unit, dict) and count not in (None, False):
+            log = int(unit.get("log", 2))
+            dots = int(unit.get("dots", 0))
+            length = fraction(unit.get("length"))
+            if isinstance(count, list):
+                per_minute = "-".join(str(c) for c in count)
+                sound = None
+            else:
+                per_minute = str(count)
+                sound = float(fraction(count) * length * 4)
+            metronome = MetronomeMark(beat_unit=NOTE_TYPE_NAMES.get(log, "quarter"), beat_unit_dots=dots, per_minute=per_minute, sound_tempo=sound)
+        return DirectionItem(words=text, metronome=metronome)
+
+    # -- the written voice --
+
+    def write_voice(self, staff: StaffBuild, voices: list[int]) -> None:
+        part = staff.part_id
+        events = sorted((e for v in voices for e in self.by_ctx[v]), key=lambda e: (e.moment.key(), e.index))
+        graces = [e for e in events if e.moment.is_grace and e.kind in CONTENT_KINDS]
+        if graces:
+            groups: dict[Fraction, list[Record]] = defaultdict(list)
+            for e in graces:
+                groups[e.moment.main].append(e)
+            for moment, group in groups.items():
+                self.issue("unsupported-node", f"Grace notes in {part} are not converted yet.", group, part=part, dropped=True)
+
+        groups: dict[Fraction, list[Record]] = defaultdict(list)
+        for e in events:
+            if not e.moment.is_grace:
+                groups[e.moment.main].append(e)
+        moments = sorted(groups)
+        active_ties: set[tuple] = set()
+        slur_stack: list[int] = []
+        next_slur = 1
+        last_group: NoteGroupItem | None = None
+        cursor = None
+        for moment in moments:
+            group = groups[moment]
+            notes = [e for e in group if e.kind == "note-event"]
+            rests = [e for e in group if e.kind in ("rest-event", "multi-measure-rest-event")]
+            sounding = notes or rests
+            for e in group:
+                if e.kind == "breathing-event":
+                    if last_group is not None and last_group.notes:
+                        last_group.notes[0].breath_mark = True
+                    else:
+                        self.warn_once(("breath", moment), "breath-unattached", "A breath mark could not be attached to a note.", [e], part)
+            if not sounding:
+                continue
+            if notes and rests:
+                self.issue("other", f"Notes and rests start together in one voice of {part}; the rests were dropped.", rests, part=part, dropped=True)
+            unpitched = [e for e in notes if _pitch(e.props) is None]
+            if unpitched:
+                self.issue("unsupported-node", f"Unpitched notes in {part} are not converted.", unpitched, part=part, dropped=True)
+                notes = [e for e in notes if e not in unpitched]
+                if not notes and not rests:
+                    continue
+            members = notes if notes else rests[:1]
+            for extra in rests[1:] if not notes else []:
+                self.issue("other", f"Two rests start together in one voice of {part}; one was dropped.", [extra], part=part, dropped=True)
+            length = max(e.duration for e in members)
+            if cursor is not None and moment > cursor:
+                self.place_forward(staff, cursor, moment)
+            elif cursor is not None and moment < cursor:
+                self.warn_once(("overlap", moment, part), "measure-overfilled", f"Notes overlap in one voice of {part} at measure {self.grid.number(moment)}.", members, part)
+            cursor = max(cursor or ZERO, moment + length)
+
+            # attachments carried by the group (chord-level) and by each note
+            tie_all = any(e.kind == "tie-event" for e in group)
+            starts = sum(1 for e in group if e.kind == "slur-event" and fraction(e.props.get("span-direction")) == -1)
+            stops = sum(1 for e in group if e.kind == "slur-event" and fraction(e.props.get("span-direction")) == 1)
+            group_arts = [str(e.props.get("articulation-type")) for e in group if e.kind == "articulation-event"]
+
+            first = members[0]
+            if first.kind == "multi-measure-rest-event":
+                self.place_measure_rests(staff, moment, length)
+                for e in members:
+                    self.status[e.index] = "written"
+                last_group = None
+                continue
+
+            built: list[Note] = []
+            for e in members:
+                d = e.props.get("duration") or {}
+                scale = fraction(d.get("scale") if isinstance(d, dict) else 1) or Fraction(1)
+                note = Note(
+                    pitch=None if e.kind != "note-event" else _pitch(e.props),
+                    is_rest=e.kind != "note-event",
+                    duration=length,
+                    type_name=NOTE_TYPE_NAMES.get(int(d.get("log", 2))) if isinstance(d, dict) else None,
+                    dots=int(d.get("dots", 0)) if isinstance(d, dict) else 0,
+                )
+                if scale != 1:
+                    note.tuplet_actual, note.tuplet_normal = scale.denominator, scale.numerator
+                own = e.props.get("articulations") or []
+                if tie_all or any(a.get("name") == "tie-event" for a in own if isinstance(a, dict)):
+                    note.tie_start = not note.is_rest
+                for a in own:
+                    if isinstance(a, dict) and a.get("name") == "articulation-event":
+                        self.articulation(note, str(a.get("type")), e, part)
+                built.append(note)
+                self.status[e.index] = "written"
+            for art in group_arts:
+                self.articulation(built[0], art, group[0], part)
+            for _ in range(stops):
+                if slur_stack:
+                    built[0].slur_stops.append(slur_stack.pop())
+                else:
+                    self.warn_once(("slur", moment, part), "slur-unmatched", "Encountered slur stop without an active slur.", [first], part)
+            for _ in range(starts):
+                built[0].slur_starts.append(next_slur)
+                slur_stack.append(next_slur)
+                next_slur += 1
+            for note in built:
+                if note.pitch is not None:
+                    key = (note.pitch.step, note.pitch.alter, note.pitch.octave)
+                    if key in active_ties:
+                        note.tie_stop = True
+                    if note.tie_start:
+                        active_ties.add(key)
+                    else:
+                        active_ties.discard(key)
+            last_group = self.place_notes(staff, moment, length, built, scale_of(members[0]))
+
+    def articulation(self, note: Note, kind: str, record: Record, part: str) -> None:
+        if kind in ARTICULATIONS:
+            if kind not in note.articulations:
+                note.articulations.append(kind)
+        elif kind in TECHNICALS:
+            if kind not in note.technicals:
+                note.technicals.append(kind)
+        elif kind == "fermata":
+            note.fermata = True
+        else:
+            self.warn_once(("articulation", kind), "unsupported-attachment", f"Articulation '{kind}' is not converted.", [record], part)
+
+    def place_forward(self, staff: StaffBuild, start: Fraction, end: Fraction) -> None:
+        for a, b in self.pieces(start, end):
+            self.place(staff, a, 2, ForwardItem(duration=b - a))
+
+    def place_measure_rests(self, staff: StaffBuild, start: Fraction, length: Fraction) -> None:
+        for a, b in self.pieces(start, start + length):
+            index = self.grid.index(a)
+            m_start, m_end = self.grid.bounds(index)
+            whole = a == m_start and b == m_end
+            shapes = [(b - a, None, 0)] if whole else split_shapes(b - a)
+            t = a
+            for piece, log, dots in shapes:
+                rest = Note(
+                    pitch=None, is_rest=True, duration=piece, dots=dots, measure_rest=whole,
+                    type_name=NOTE_TYPE_NAMES.get(log) if log is not None else None,
+                )
+                self.place(staff, t, 2, NoteGroupItem(notes=[rest], duration=piece))
+                t += piece
+
+    def pieces(self, start: Fraction, end: Fraction) -> list[tuple[Fraction, Fraction]]:
+        out = []
+        t = start
+        while t < end:
+            _, m_end = self.grid.bounds(self.grid.index(t))
+            b = min(end, m_end) if m_end > t else end
+            out.append((t, b))
+            t = b
+        return out
+
+    def place_notes(self, staff: StaffBuild, moment: Fraction, length: Fraction, notes: list[Note], scale: Fraction) -> NoteGroupItem:
+        """Place a note group, split at barlines into tied notes of plain values."""
+
+        pieces = self.pieces(moment, moment + length)
+        if len(pieces) == 1:
+            group = NoteGroupItem(notes=notes, duration=length)
+            self.place(staff, moment, 2, group)
+            return group
+        shapes: list[tuple[Fraction, Fraction, int, int]] = []
+        for a, b in pieces:
+            for piece, log, dots in split_shapes((b - a) / scale):
+                shapes.append((a, piece * scale, log, dots))
+                a += piece * scale
+        group = None
+        for k, (at, duration, log, dots) in enumerate(shapes):
+            first, last = k == 0, k == len(shapes) - 1
+            copies = []
+            for note in notes:
+                copy = Note(
+                    pitch=note.pitch, is_rest=note.is_rest, duration=duration,
+                    type_name=NOTE_TYPE_NAMES.get(log), dots=dots,
+                    tuplet_actual=note.tuplet_actual, tuplet_normal=note.tuplet_normal,
+                )
+                if first:
+                    copy.tie_stop = note.tie_stop
+                    copy.slur_starts, copy.slur_stops = note.slur_starts, note.slur_stops
+                    copy.articulations, copy.technicals, copy.fermata = note.articulations, note.technicals, note.fermata
+                else:
+                    copy.tie_stop = not note.is_rest
+                copy.tie_start = (not note.is_rest) and (note.tie_start if last else True)
+                copies.append(copy)
+            group = NoteGroupItem(notes=copies, duration=duration)
+            self.place(staff, at, 2, group)
+        return group
+
+    # -- accounting --
+
+    def account(self) -> None:
+        unaccounted = [e for e in self.r.events if e.kind in CONTENT_KINDS and e.index not in self.status]
+        if unaccounted:
+            self.issue(
+                "other",
+                "Some content was neither written nor reported: "
+                + ", ".join(f"{v} {k}" for k, v in _counts(unaccounted).items() if v) + ".",
+                unaccounted,
+                dropped=True,
+            )
+        translated = {
+            (e.origin.get("file"), e.origin.get("line"), e.origin.get("column"))
+            for e in self.r.events
+            if e.kind in CONTENT_KINDS and e.origin
+        }
+        content_inventory = [i for i in self.r.inventory if i.kind in ("NoteEvent", "RestEvent", "MultiMeasureRestEvent", "LyricEvent", "BassFigureEvent")]
+        missing = [i for i in content_inventory if i.origin_key() is not None and i.origin_key() not in translated]
+        if missing:
+            counts = {"notes": 0, "rests": 0, "syllables": 0, "figures": 0}
+            names = {"NoteEvent": "notes", "RestEvent": "rests", "MultiMeasureRestEvent": "rests", "LyricEvent": "syllables", "BassFigureEvent": "figures"}
+            for item in missing:
+                counts[names[item.kind]] += 1
+            message = (
+                "LilyPond did not translate some of the source's music (for example lyric syllables beyond the end of their melody): "
+                + ", ".join(f"{v} {k}" for k, v in counts.items() if v) + "."
+            )
+            self.warnings.append(message)
+            self.issues.append(Issue(kind="not-translated", message=message, origin=missing[0].origin, node=missing[0].kind, counts=counts))
+        if "AutoChangeMusic" in self.markers or any(
+            e.kind in SOUNDING and e.staff is not None and self.staff_of(e.ctx) not in (None, e.staff)
+            for e in self.r.events
+        ):
+            kind = "autochange" if "AutoChangeMusic" in self.markers else "staff-change"
+            self.warn_once(("staff-change",), kind, "Notes that change staff are written on their voice's own staff.")
+        for marker, name in (("PercentRepeatedMusic", "percent"), ("TremoloRepeatedMusic", "tremolo")):
+            if marker in self.markers:
+                self.warn_once(("unfolded", name), "unsupported-node", f"\\repeat {name} is written unfolded.")
+
+    # -- measures --
+
+    def measures_for(self, staff: StaffBuild) -> list[Measure]:
+        notes = [p for p in staff.placed if isinstance(p.item, (NoteGroupItem, ForwardItem))]
+        if not any(isinstance(p.item, NoteGroupItem) for p in notes):
+            return []
+        last = max(self.grid.index(p.moment) for p in notes)
+        measures = [Measure(number=i + 1) for i in range(last + 1)]
+        if self.grid.pickup:
+            measures[0].implicit = True
+        divisions = 1
+        for p in notes:
+            value = p.item.duration * 4
+            divisions = _lcm(divisions, value.denominator)
+        measures[0].items.append(AttributesItem(divisions=divisions))
+        filled = [ZERO] * len(measures)
+        for p in sorted(staff.placed, key=lambda p: (p.moment, p.order, p.seq)):
+            index = min(self.grid.index(p.moment), last)
+            measures[index].items.append(p.item)
+            if isinstance(p.item, (NoteGroupItem, ForwardItem)):
+                filled[index] += p.item.duration
+        for moment, style in staff.barlines.items():
+            index = self.grid.index(moment)
+            start, _ = self.grid.bounds(index)
+            if moment == start and index > 0:
+                index -= 1
+            if index <= last:
+                measures[index].right_barline = style
+        for index, measure in enumerate(measures):
+            start, end = self.grid.bounds(index)
+            if filled[index] > end - start:
+                message = f"Measure {measure.number} overfilled by {filled[index] - (end - start)}; preserving note order in output."
+                self.warnings.append(message)
+                self.issues.append(Issue(kind="measure-overfilled", message=message, part=staff.part_id, measure=measure.number))
+        return measures
+
+
+def scale_of(record: Record) -> Fraction:
+    d = record.props.get("duration")
+    scale = fraction(d.get("scale")) if isinstance(d, dict) else Fraction(1)
+    return scale or Fraction(1)

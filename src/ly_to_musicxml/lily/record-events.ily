@@ -128,10 +128,12 @@
      numerator denominator repeat-count return-count volta-numbers
      alternative-dir alternative-increment tempo-unit metronome-count
      drum-type tremolo-type break-penalty bar-type label measure-length
-     duration grace-slash))
+     duration grace-slash pitch-alist tonic ottava-number))
 
 #(define (recorder-event-value sym v)
-   (cond ((ly:pitch? v) (recorder-pitch v))
+   (cond ((eq? sym 'pitch-alist)
+          (map (lambda (p) (list (car p) (cdr p))) (filter pair? v)))
+         ((ly:pitch? v) (recorder-pitch v))
          ((ly:duration? v) (recorder-duration v))
          ((ly:moment? v) (recorder-moment v))
          ((eq? sym 'text) (recorder-text v))
@@ -299,12 +301,17 @@
 #(define recorder-inventory-kinds
    '(NoteEvent RestEvent MultiMeasureRestEvent LyricEvent BassFigureEvent))
 
+%% Constructs the converter reports by name; listed in the inventory as markers.
+#(define recorder-marker-kinds
+   '(AutoChangeMusic PartCombineMusic GraceMusic VoltaRepeatedMusic
+     PercentRepeatedMusic TremoloRepeatedMusic))
+
 #(define (recorder-inventory music)
    (let ((items '()))
      (let walk ((m music))
        (if (ly:music? m)
            (begin
-             (if (memq (ly:music-property m 'name) recorder-inventory-kinds)
+             (if (memq (ly:music-property m 'name) (append recorder-inventory-kinds recorder-marker-kinds))
                  (set! items (cons `((kind . ,(ly:music-property m 'name))
                                      (origin . ,(recorder-origin (ly:music-property m 'origin #f))))
                                    items)))
@@ -319,15 +326,34 @@
                       (ly:score-output-defs score))))
      (if (pair? own) (car own) (ly:parser-lookup '$defaultlayout))))
 
-#(define (recorder-run-score! score book-index)
+#(define (recorder-header-fields header)
+   (if (module? header)
+       (filter cdr
+               (module-map (lambda (sym var)
+                             (let ((v (and (variable-bound? var) (variable-ref var))))
+                               (cons sym (cond ((string? v) v)
+                                               ((markup? v) (markup->string v))
+                                               ((number? v) v)
+                                               (else #f)))))
+                           header))
+       '()))
+
+#(define (recorder-run-score! score book-index score-in-book)
    (set! recorder-score-count (1+ recorder-score-count))
-   (let ((music (ly:score-music score)))
+   ;; Percent and tremolo repeats are unfolded (lilypond-conversion 7.4); the
+   ;; inventory is taken first, so the converter can warn about them.
+   (let* ((source (ly:score-music score))
+          (music (unfold-repeats '(percent tremolo) (ly:music-deep-copy source))))
      (recorder-write!
       `((rec . score-start) (score . ,recorder-score-count) (book . ,book-index)
+        (score-in-book . ,score-in-book)
+        (header . ,(recorder-header-fields (ly:score-header score)))
         (outputs . ,(map (lambda (od) (if (ly:output-def-lookup od 'is-layout #f) 'layout 'other))
                          (ly:score-output-defs score)))))
-     (recorder-write! `((rec . tree) (score . ,recorder-score-count) (items . ,(recorder-inventory music))))
-     (ly:run-translator music (recorder-layout-of score))
+     (recorder-write! `((rec . tree) (score . ,recorder-score-count) (items . ,(recorder-inventory source))))
+     ;; A score with no length has nothing to translate; LilyPond would only warn.
+     (if (ly:moment<? ZERO-MOMENT (ly:music-length music))
+         (ly:run-translator music (recorder-layout-of score)))
      (recorder-flush!)
      (recorder-write! `((rec . score-end) (score . ,recorder-score-count)))))
 
@@ -335,10 +361,16 @@
 
 #(define (recorder-run-book! book)
    (set! recorder-book-count (1+ recorder-book-count))
-   (let ((index recorder-book-count))
+   (let ((index recorder-book-count)
+         (in-book 0))
+     (recorder-write! `((rec . book-start) (book . ,index)
+                        (header . ,(recorder-header-fields (ly:book-header book)))))
      (let walk ((b book))
        (for-each walk (reverse (ly:book-book-parts b)))
-       (for-each (lambda (s) (recorder-run-score! s index)) (reverse (ly:book-scores b))))))
+       (for-each (lambda (s)
+                   (set! in-book (1+ in-book))
+                   (recorder-run-score! s index in-book))
+                 (reverse (ly:book-scores b))))))
 
 #(define (recorder-book-handler book)
    (recorder-run-book! book)
