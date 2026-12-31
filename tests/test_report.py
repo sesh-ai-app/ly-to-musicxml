@@ -171,3 +171,30 @@ def test_exit_statuses_are_distinct_and_documented():
     text = (ROOT / "docs" / "cli.md").read_text(encoding="utf-8")
     for status in statuses:
         assert f"| `{status}` |" in text
+
+
+def test_outputs_say_which_scores_have_midi(lilypond, tmp_path):
+    source = tmp_path / "midi.ly"
+    source.write_text(
+        '\\version "2.27.6"\n'
+        "\\score { { c'1 } \\layout { } }\n"
+        "\\score { { d'1 } \\midi { } }\n"
+        "\\score { { e'1 } \\layout { } \\midi { } }\n",
+        encoding="utf-8",
+    )
+    _, report = run(source, tmp_path, "--lilypond-bin", str(lilypond))
+    assert [o["midi"] for o in report["outputs"]] == [False, True, True]
+
+
+def test_a_scores_own_layout_is_used(lilypond, tmp_path):
+    """A context defined in the score's own \\layout is recorded."""
+
+    source = tmp_path / "own-layout.ly"
+    source.write_text(
+        '\\version "2.27.6"\n'
+        '\\score { \\new Staff \\new Upper { c\'4 d\' e\' f\' }\n'
+        '  \\layout { \\context { \\Voice \\name "Upper" \\alias "Voice" } \\context { \\Staff \\accepts "Upper" } } }\n',
+        encoding="utf-8",
+    )
+    status, report = run(source, tmp_path, "--strict", "--lilypond-bin", str(lilypond))
+    assert status == cli.EXIT_OK and report["dropped"] == []

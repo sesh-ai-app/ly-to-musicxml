@@ -158,6 +158,7 @@ def build_report(data: ReportData) -> dict[str, Any]:
                 "book": output.book,
                 "score": output.score,
                 "unfolded": data.unfolded,
+                "midi": output.parsed.midi,
                 "parts": [
                     {
                         "id": part.identifier,

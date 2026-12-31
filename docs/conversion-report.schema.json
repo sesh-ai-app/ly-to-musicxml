@@ -205,6 +205,10 @@
               ],
               "additionalProperties": false
             }
+          },
+          "midi": {
+            "type": "boolean",
+            "description": "Whether the score has a \\midi block, so LilyPond writes a MIDI file for it."
           }
         },
         "required": [
@@ -212,7 +216,8 @@
           "book",
           "score",
           "unfolded",
-          "parts"
+          "parts",
+          "midi"
         ],
         "additionalProperties": false
       }

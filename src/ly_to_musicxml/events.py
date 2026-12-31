@@ -95,6 +95,7 @@ class ScoreRecords:
     book: int
     score_in_book: int
     header: dict[str, Any]
+    outputs: list[str] = field(default_factory=list)  # output definitions: "layout", "midi"
     inventory: list[InventoryItem] = field(default_factory=list)
     contexts: dict[int, Context] = field(default_factory=dict)
     context_end: dict[int, Fraction] = field(default_factory=dict)
@@ -137,6 +138,7 @@ def parse_records(lines: Iterable[str]) -> list[BookRecords]:
                 book=int(raw["book"]),
                 score_in_book=int(raw.get("score-in-book") or len(books[-1].scores) + 1),
                 header=_header(raw.get("header")),
+                outputs=[str(o) for o in raw.get("outputs") or [] if isinstance(o, str)],
             )
             books[-1].scores.append(current)
             continue
