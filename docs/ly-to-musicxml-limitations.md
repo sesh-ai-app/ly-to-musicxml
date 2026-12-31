@@ -77,7 +77,11 @@ Known limits:
 
 - Every voice on a staff is written. Voice contexts that never sound together share one MusicXML voice, numbered in the order the contexts were created, so the main line keeps voice 1 through a `<< { } \\ { } >>` passage. Voices are written one after another in each measure with `backup`, and every silent span, including spacer rests, is a `forward`, so each voice fills the measure. Stems follow `\voiceOne`–`\voiceFour` and `\stemUp`/`\stemDown`. Directions keep the voice that produced them, with an `offset` when they fall inside one of that voice's notes. A clef, key or time change that falls inside a note in every voice is written after that note, with a warning.
 - Slur numbers are interleaved by voice (voice v of n uses v, v + n, ...), so voices never share a slur number.
-- Each staff is its own part, also in a `PianoStaff`. `\change Staff` and `\autoChange` notes stay on their voice's own staff, with a `staff-change` or `autochange` warning.
+- The staves of a `PianoStaff` or `GrandStaff` are one part, with `staves` and a `staff` number on every note, direction and clef, numbered top to bottom. Voices are numbered 1–4 on staff 1, 5–8 on staff 2 and so on (sequentially if a staff has more than four). A key or time every staff has at the same moment is written once; otherwise per staff. Any other staff is its own part.
+- A `StaffGroup` or `ChoirStaff` is written as a `part-group` with a bracket, with its `instrumentName` as the group name.
+- Part names and abbreviations come from `instrumentName` and `shortInstrumentName`, on the `PianoStaff` or else its first staff that has one.
+- After `\change Staff` or `\autoChange`, a note is written on the staff it sounds on, in its own voice. A change to a staff of another part is warned (`staff-change` or `autochange`) and the note stays on its own staff.
+- Every output is checked against the MusicXML schema in `musicxml/schema/` by the tests, not at run time.
 - Lyrics and figured bass are reported as Dropped_Music (`outside-staff`). Grace notes are reported as Dropped_Music (`unsupported-node`).
 - Volta repeats are written once, without repeat barlines or endings (warning). Percent and tremolo repeats are written unfolded (warning).
 - Nested tuplets get the product of their ratios as `time-modification`, but no tuplet notations.
@@ -92,7 +96,7 @@ Builds the Conversion_Report (`--report`), described by `docs/conversion-report.
 Known limits:
 
 - `convertLy` is always `{"ran": false}` until `--convert-ly` exists.
-- Voice counts are per part with one staff: `found` and `written` are the number of MusicXML voices.
+- Voice counts are per staff of each part: `found` and `written` are the number of MusicXML voices on that staff.
 
 ## src/ly_to_musicxml/model.py
 

@@ -40,6 +40,7 @@ from .model import (
     OctaveShift,
     ParsedDocument,
     Part,
+    PartGroup,
     Pitch,
     Score,
     VoiceCount,
@@ -60,6 +61,8 @@ TECHNICALS = {"upbow", "downbow"}
 
 STAFF_TYPES = {"Staff", "RhythmicStaff", "TabStaff", "DrumStaff"}
 SINGLE_PART_GROUPS = {"PianoStaff", "GrandStaff"}
+# Groups of parts and the MusicXML group-symbol each is drawn with.
+PART_GROUPS = {"StaffGroup": "bracket", "ChoirStaff": "bracket"}
 CONTENT_KINDS = {
     "note-event": "notes",
     "rest-event": "rests",
@@ -283,28 +286,60 @@ class Placed:
 
 
 @dataclass(slots=True)
-class StaffBuild:
-    number: int
-    context: Context
+class PartBuild:
+    """One MusicXML part: a staff, or the staves of a PianoStaff or GrandStaff."""
+
     part_id: str
+    context: Context
+    staves: list["StaffBuild"] = field(default_factory=list)
     name: str | None = None
-    placed: list[Placed] = field(default_factory=list)
-    barlines: dict[Fraction, str] = field(default_factory=dict)
-    voices_found: int = 0
-    voices_written: int = 0
+    abbreviation: str | None = None
+    voice_numbers: list[int] = field(default_factory=list)
     active_slurs: dict[int, set[int]] = field(default_factory=lambda: defaultdict(set))
 
     def new_slur(self, voice: int) -> int:
-        """A slur number no other open slur on the staff uses. Voice ``v`` of
-        ``n`` takes v, v + n, v + 2n, ..., so slurs in different voices never
+        """A slur number no other open slur in the part uses. The k-th of n
+        voices takes k, k + n, k + 2n, ..., so slurs in different voices never
         share a number, and the numbers stay small (MusicXML allows 1 to 16)."""
 
-        step = max(1, self.voices_found)
-        number = voice
+        step = max(1, len(self.voice_numbers))
+        number = self.voice_numbers.index(voice) + 1 if voice in self.voice_numbers else voice
         while number in self.active_slurs[voice]:
             number += step
         self.active_slurs[voice].add(number)
         return number
+
+    @property
+    def multi(self) -> bool:
+        return len(self.staves) > 1
+
+
+@dataclass(slots=True)
+class StaffBuild:
+    number: int
+    context: Context
+    part: PartBuild
+    index: int = 1
+    placed: list[Placed] = field(default_factory=list)
+    barlines: dict[Fraction, str] = field(default_factory=dict)
+    voices_found: int = 0
+    voices_written: int = 0
+    layer_of: dict[int, int] = field(default_factory=dict)
+    voice_base: int = 0
+
+    @property
+    def part_id(self) -> str:
+        return self.part.part_id
+
+    @property
+    def staff_number(self) -> int | None:
+        """The ``staff`` written on notes, directions and clefs; None in a one-staff part."""
+
+        return self.index if self.part.multi else None
+
+    def voice_of(self, context: int) -> int | None:
+        layer = self.layer_of.get(context)
+        return None if layer is None else self.voice_base + layer + 1
 
 
 class ScoreBuilder:
@@ -356,6 +391,8 @@ class ScoreBuilder:
             self.issue(kind, message, records, part)
 
     def place(self, staff: StaffBuild, moment: Fraction, order: int, item: MeasureItem, voice: int | None = None) -> None:
+        if isinstance(item, DirectionItem):
+            item.staff = staff.staff_number
         self.seq += 1
         staff.placed.append(Placed(moment, order, self.seq, item, voice))
 
@@ -369,12 +406,37 @@ class ScoreBuilder:
             ctx = self.r.contexts.get(ctx.parent) if ctx.parent is not None else None
         return None
 
+    def ancestors(self, ctx_number: int) -> list[Context]:
+        out = []
+        ctx = self.r.contexts.get(ctx_number)
+        while ctx is not None and ctx.parent is not None:
+            ctx = self.r.contexts.get(ctx.parent)
+            if ctx is not None:
+                out.append(ctx)
+        return out
+
     def build(self) -> Score:
         contexts = self.r.contexts
         staves = [c for c in sorted(contexts.values(), key=lambda c: c.number) if c.type in STAFF_TYPES]
+
+        # Parts: a PianoStaff or GrandStaff is one part with a staff per Staff
+        # (the nearest such group); any other staff is a part of its own.
+        parts: list[PartBuild] = []
+        part_of_group: dict[int, PartBuild] = {}
         builds: dict[int, StaffBuild] = {}
-        for index, ctx in enumerate(staves, start=1):
-            builds[ctx.number] = StaffBuild(number=ctx.number, context=ctx, part_id=f"P{index}")
+        for ctx in staves:
+            group = next((a for a in self.ancestors(ctx.number) if a.type in SINGLE_PART_GROUPS), None)
+            if group is not None and group.number in part_of_group:
+                part = part_of_group[group.number]
+            else:
+                part = PartBuild(part_id=f"P{len(parts) + 1}", context=group or ctx)
+                parts.append(part)
+                if group is not None:
+                    part_of_group[group.number] = part
+            build = StaffBuild(number=ctx.number, context=ctx, part=part, index=len(part.staves) + 1)
+            part.staves.append(build)
+            builds[ctx.number] = build
+        self.builds = builds
 
         voices_by_staff: dict[int, list[int]] = defaultdict(list)
         for number, events in sorted(self.by_ctx.items()):
@@ -401,61 +463,116 @@ class ScoreBuilder:
                     dropped=True,
                 )
 
-        for staff_number, build in builds.items():
-            self.build_staff(build, voices_by_staff.get(staff_number, []))
+        for build in builds.values():
+            self.assign_layers(build, voices_by_staff.get(build.number, []))
+        for part in parts:
+            # Voices 1-4 on staff 1, 5-8 on staff 2 and so on, the usual MusicXML
+            # numbering; sequential when a staff has more than four voices.
+            wide = any(b.voices_found > 4 for b in part.staves)
+            base = 0
+            for b in part.staves:
+                b.voice_base = base if wide else 4 * (b.index - 1)
+                base += b.voices_found
+                part.voice_numbers.extend(b.voice_base + k + 1 for k in range(b.voices_found))
+            self.part_names(part)
+        for build in builds.values():
+            self.build_staff(build, voices_by_staff.get(build.number, []))
 
         self.account()
 
-        parts = []
-        for build in builds.values():
-            measures = self.measures_for(build)
+        written: list[Part] = []
+        index_of: dict[str, int] = {}
+        for part in parts:
+            measures = self.measures_for(part)
             if not measures:
                 continue
-            parts.append(
+            index_of[part.part_id] = len(written)
+            written.append(
                 Part(
-                    identifier=build.part_id,
-                    name=build.name or build.part_id,
+                    identifier=part.part_id,
+                    name=part.name or part.part_id,
+                    abbreviation=part.abbreviation,
                     measures=measures,
-                    voices=[VoiceCount(staff=1, found=build.voices_found, written=build.voices_written)],
+                    staves=len(part.staves),
+                    voices=[VoiceCount(staff=b.index, found=b.voices_found, written=b.voices_written) for b in part.staves],
                 )
             )
         return Score(
             identifier=f"book{self.r.book:02d}-score{self.r.score_in_book:02d}",
             header=self.header,
-            parts=parts,
+            parts=written,
             warnings=self.warnings,
             issues=self.issues,
+            part_groups=self.part_groups(parts, index_of),
         )
+
+    def part_groups(self, parts: list[PartBuild], index_of: dict[str, int]) -> list[PartGroup]:
+        groups = []
+        for ctx in sorted(self.r.contexts.values(), key=lambda c: c.number):
+            symbol = PART_GROUPS.get(ctx.type)
+            if symbol is None:
+                continue
+            members = [
+                index_of[p.part_id] for p in parts
+                if p.part_id in index_of and any(a.number == ctx.number for a in [p.context, *self.ancestors(p.context.number)])
+            ]
+            if members:
+                name, short = self.names_of(ctx.number)
+                groups.append(PartGroup(first=min(members), last=max(members), symbol=symbol, name=name, abbreviation=short))
+        return groups
+
+    def names_of(self, ctx_number: int) -> tuple[str | None, str | None]:
+        """The first instrumentName and shortInstrumentName set in a context."""
+
+        name = short = None
+        for p in sorted(self.r.properties, key=lambda p: (p.moment.main, p.index)):
+            if p.ctx != ctx_number:
+                continue
+            if p.kind == "instrumentName" and name is None:
+                name = _text(p.props.get("value"))
+            elif p.kind == "shortInstrumentName" and short is None:
+                short = _text(p.props.get("value"))
+        return name, short
+
+    def part_names(self, part: PartBuild) -> None:
+        candidates = [part.context.number] + ([b.number for b in part.staves] if part.multi else [])
+        for number in candidates:
+            name, short = self.names_of(number)
+            part.name = part.name or name
+            part.abbreviation = part.abbreviation or short
 
     # -- one staff --
 
-    def build_staff(self, staff: StaffBuild, voices: list[int]) -> None:
-        sounding = {v: [e for e in self.by_ctx[v] if e.kind in SOUNDING] for v in voices}
+    def assign_layers(self, staff: StaffBuild, voices: list[int]) -> None:
+        """Voice contexts that never sound together share a MusicXML voice. Each
+        context goes to the first voice it doesn't overlap, in creation order."""
 
-        # Voice contexts that never sound together share a MusicXML voice. Each
-        # context goes to the first voice it doesn't overlap, in creation order.
         layers: list[list[tuple[Fraction, Fraction]]] = []
-        layer_of: dict[int, int] = {}
         for v in voices:
-            spans = [(e.moment.main, e.moment.main + e.duration) for e in sounding[v] if not e.moment.is_grace and e.duration > 0]
+            spans = [
+                (e.moment.main, e.moment.main + e.duration)
+                for e in self.by_ctx[v]
+                if e.kind in SOUNDING and not e.moment.is_grace and e.duration > 0
+            ]
             for i, taken in enumerate(layers):
                 if not any(a < d and c < b for a, b in spans for c, d in taken):
                     taken.extend(spans)
-                    layer_of[v] = i
+                    staff.layer_of[v] = i
                     break
             else:
                 layers.append(list(spans))
-                layer_of[v] = len(layers) - 1
+                staff.layer_of[v] = len(layers) - 1
         staff.voices_found = len(layers)
         staff.voices_written = len(layers)
 
+    def build_staff(self, staff: StaffBuild, voices: list[int]) -> None:
         self.staff_attributes(staff)
         for c in self.contexts_in(staff.number):
-            voice = layer_of[c] + 1 if c in layer_of else None
             for e in self.by_ctx[c]:
-                self.staff_event(staff, e, voice)
-        for i in range(len(layers)):
-            self.write_voice(staff, [v for v in voices if layer_of[v] == i], i + 1)
+                self.staff_event(staff, e, staff.voice_of(c))
+        for layer in range(staff.voices_found):
+            members = [v for v in voices if staff.layer_of[v] == layer]
+            self.write_voice(staff, members, staff.voice_base + layer + 1)
 
     def contexts_in(self, staff_ctx: int) -> list[int]:
         return [n for n in self.by_ctx if n == staff_ctx or self.staff_of(n) == staff_ctx]
@@ -481,15 +598,12 @@ class ScoreBuilder:
             clef = _clef(state.get("clefGlyph"), state.get("clefPosition"), state.get("clefTransposition"))
             if clef is not None and clef != last_clef:
                 last_clef = clef
-                self.place(staff, moment, 0, AttributesItem(clef_sign=clef[0], clef_line=clef[1], clef_octave_change=clef[2]))
+                self.place(staff, moment, 0, AttributesItem(clef_sign=clef[0], clef_line=clef[1], clef_octave_change=clef[2], staff=staff.staff_number))
             time = state.get("timeSignature")
             if isinstance(time, list) and len(time) == 2 and all(isinstance(x, int) for x in time):
                 if time != last_time:
                     last_time = time
-                    self.place(staff, moment, 0, AttributesItem(beats=time[0], beat_type=time[1]))
-            name = _text(state.get("instrumentName"))
-            if name and staff.name is None:
-                staff.name = name
+                    self.place(staff, moment, 0, AttributesItem(beats=time[0], beat_type=time[1], staff=staff.staff_number))
 
     def staff_event(self, staff: StaffBuild, e: Record, voice: int | None = None) -> None:
         """Key, barline and direction events in the staff's contexts. Directions
@@ -503,7 +617,7 @@ class ScoreBuilder:
             if fifths is None:
                 self.warn_once(("key", moment, staff.number), "other", f"A key in {staff.part_id} mixes sharps and flats and was not written.", [e], staff.part_id)
                 return
-            self.place(staff, moment, 0, AttributesItem(key_fifths=fifths, key_mode=_key_mode(p.get("tonic"), fifths)))
+            self.place(staff, moment, 0, AttributesItem(key_fifths=fifths, key_mode=_key_mode(p.get("tonic"), fifths), staff=staff.staff_number))
         elif kind == "bar-event":
             style = BARLINE_STYLES.get(str(p.get("bar-type")))
             if style is None:
@@ -631,6 +745,7 @@ class ScoreBuilder:
                     dots=int(d.get("dots", 0)) if isinstance(d, dict) else 0,
                     voice=number,
                     stem={1: "up", -1: "down"}.get(e.stem) if e.kind == "note-event" else None,
+                    staff=self.note_staff(staff, e),
                 )
                 if scale != 1:
                     note.tuplet_actual, note.tuplet_normal = scale.denominator, scale.numerator
@@ -647,12 +762,12 @@ class ScoreBuilder:
             for _ in range(stops):
                 if slur_stack:
                     closed = slur_stack.pop()
-                    staff.active_slurs[number].discard(closed)
+                    staff.part.active_slurs[number].discard(closed)
                     built[0].slur_stops.append(closed)
                 else:
                     self.warn_once(("slur", moment, part, number), "slur-unmatched", "Encountered slur stop without an active slur.", [first], part)
             for _ in range(starts):
-                opened = staff.new_slur(number)
+                opened = staff.part.new_slur(number)
                 built[0].slur_starts.append(opened)
                 slur_stack.append(opened)
             for note in built:
@@ -665,6 +780,24 @@ class ScoreBuilder:
                     else:
                         active_ties.discard(key)
             last_group = self.place_notes(staff, moment, length, built, scale_of(members[0]), number)
+
+    def note_staff(self, staff: StaffBuild, e: Record) -> int | None:
+        """The staff a note is on when it sounds: after ``\\change Staff`` or
+        ``\\autoChange`` that may be another staff of the same part. A change to a
+        staff of another part is warned, and the note stays on its own staff."""
+
+        target = self.builds.get(e.staff) if e.staff is not None else None
+        if target is None or target is staff:
+            return staff.staff_number
+        if target.part is staff.part:
+            return target.staff_number
+        kind = "autochange" if "AutoChangeMusic" in self.markers else "staff-change"
+        self.warn_once(
+            ("cross-part", staff.part_id, target.part_id), kind,
+            f"Notes in {staff.part_id} move to a staff of {target.part_id}; they are written on their own staff.",
+            [e], staff.part_id,
+        )
+        return staff.staff_number
 
     def articulation(self, note: Note, kind: str, record: Record, part: str) -> None:
         if kind in ARTICULATIONS:
@@ -687,7 +820,7 @@ class ScoreBuilder:
             t = a
             for piece, log, dots in shapes:
                 rest = Note(
-                    pitch=None, is_rest=True, duration=piece, dots=dots, measure_rest=whole, voice=voice,
+                    pitch=None, is_rest=True, duration=piece, dots=dots, measure_rest=whole, voice=voice, staff=staff.staff_number,
                     type_name=NOTE_TYPE_NAMES.get(log) if log is not None else None,
                 )
                 self.place(staff, t, 2, NoteGroupItem(notes=[rest], duration=piece), voice)
@@ -725,7 +858,7 @@ class ScoreBuilder:
                     pitch=note.pitch, is_rest=note.is_rest, duration=duration,
                     type_name=NOTE_TYPE_NAMES.get(log), dots=dots,
                     tuplet_actual=note.tuplet_actual, tuplet_normal=note.tuplet_normal,
-                    voice=note.voice, stem=note.stem,
+                    voice=note.voice, stem=note.stem, staff=note.staff,
                 )
                 if first:
                     copy.tie_stop = note.tie_stop
@@ -769,27 +902,22 @@ class ScoreBuilder:
             )
             self.warnings.append(message)
             self.issues.append(Issue(kind="not-translated", message=message, origin=missing[0].origin, node=missing[0].kind, counts=counts))
-        if "AutoChangeMusic" in self.markers or any(
-            e.kind in SOUNDING and e.staff is not None and self.staff_of(e.ctx) not in (None, e.staff)
-            for e in self.r.events
-        ):
-            kind = "autochange" if "AutoChangeMusic" in self.markers else "staff-change"
-            self.warn_once(("staff-change",), kind, "Notes that change staff are written on their voice's own staff.")
         for marker, name in (("PercentRepeatedMusic", "percent"), ("TremoloRepeatedMusic", "tremolo")):
             if marker in self.markers:
                 self.warn_once(("unfolded", name), "unsupported-node", f"\\repeat {name} is written unfolded.")
 
     # -- measures --
 
-    def measures_for(self, staff: StaffBuild) -> list[Measure]:
-        notes = [p for p in staff.placed if isinstance(p.item, NoteGroupItem)]
+    def measures_for(self, part: PartBuild) -> list[Measure]:
+        placed = [p for b in part.staves for p in b.placed]
+        notes = [p for p in placed if isinstance(p.item, NoteGroupItem)]
         if not notes:
             return []
         grid = self.grid
         last = max(grid.index(p.moment) for p in notes)
         by_measure: dict[int, dict[int, list[Placed]]] = defaultdict(lambda: defaultdict(list))
         others: dict[int, list[Placed]] = defaultdict(list)
-        for p in staff.placed:
+        for p in placed:
             index = min(grid.index(p.moment), last)
             if isinstance(p.item, NoteGroupItem):
                 by_measure[index][p.voice or 1].append(p)
@@ -797,7 +925,7 @@ class ScoreBuilder:
                 others[index].append(p)
 
         divisions = 1
-        for p in staff.placed:
+        for p in placed:
             start, _ = grid.bounds(min(grid.index(p.moment), last))
             divisions = _lcm(divisions, ((p.moment - start) * 4).denominator)
             if isinstance(p.item, NoteGroupItem):
@@ -809,12 +937,13 @@ class ScoreBuilder:
         measures = []
         for index in range(last + 1):
             measure = Measure(number=index + 1, implicit=index == 0 and grid.pickup)
-            measure.items = self.measure_items(staff, index, by_measure[index], others[index])
+            measure.items = self.measure_items(part, index, by_measure[index], self.merge_shared(part, others[index]))
             if index == 0:
                 measure.items.insert(0, AttributesItem(divisions=divisions))
             measures.append(measure)
 
-        for moment, style in staff.barlines.items():
+        barlines = {m: st for b in part.staves for m, st in b.barlines.items()}
+        for moment, style in barlines.items():
             index = grid.index(moment)
             start, _ = grid.bounds(index)
             if moment == start and index > 0:
@@ -823,8 +952,31 @@ class ScoreBuilder:
                 measures[index].right_barline = style
         return measures
 
+    def merge_shared(self, part: PartBuild, others: list[Placed]) -> list[Placed]:
+        """In a part with several staves, a key or time that every staff has at
+        the same moment is written once, for all staves."""
+
+        if not part.multi:
+            return others
+        out: list[Placed] = []
+        seen: dict[tuple, list[Placed]] = defaultdict(list)
+        for p in others:
+            item = p.item
+            if isinstance(item, AttributesItem) and item.clef_sign is None and (item.key_fifths is not None or item.beats is not None):
+                seen[(p.moment, item.key_fifths, item.key_mode, item.beats, item.beat_type)].append(p)
+            else:
+                out.append(p)
+        for group in seen.values():
+            if len({p.item.staff for p in group}) == len(part.staves):
+                first = group[0]
+                first.item.staff = None
+                out.append(first)
+            else:
+                out.extend(group)
+        return out
+
     def measure_items(
-        self, staff: StaffBuild, index: int, voices: dict[int, list[Placed]], others: list[Placed]
+        self, part: PartBuild, index: int, voices: dict[int, list[Placed]], others: list[Placed]
     ) -> list[MeasureItem]:
         """One measure: its opening attributes, then each voice in turn, with
         ``backup`` between voices and ``forward`` filling every silent span."""
@@ -848,9 +1000,9 @@ class ScoreBuilder:
                 if target is None:
                     target = numbers[0]
                     self.warn_once(
-                        ("attributes-mid-note", staff.part_id, index), "other",
-                        f"A clef, key or time change in measure {index + 1} of {staff.part_id} falls inside a note in every voice; it is written after that note.",
-                        part=staff.part_id,
+                        ("attributes-mid-note", part.part_id, index), "other",
+                        f"A clef, key or time change in measure {index + 1} of {part.part_id} falls inside a note in every voice; it is written after that note.",
+                        part=part.part_id,
                     )
                 assigned[target].append(p)
             else:
@@ -891,7 +1043,7 @@ class ScoreBuilder:
             elif t > end:
                 message = f"Measure {index + 1} overfilled by {t - end} in voice {v}; preserving note order in output."
                 self.warnings.append(message)
-                self.issues.append(Issue(kind="measure-overfilled", message=message, part=staff.part_id, measure=index + 1))
+                self.issues.append(Issue(kind="measure-overfilled", message=message, part=part.part_id, measure=index + 1))
         return items
 
 

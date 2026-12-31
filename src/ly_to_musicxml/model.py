@@ -40,6 +40,10 @@ class AttributesItem(MeasureItem):
     clef_sign: str | None = None
     clef_line: int | None = None
     clef_octave_change: int | None = None
+    staves: int | None = None
+    # The staff a clef, key or time belongs to, in a part with several staves.
+    # None means all staves.
+    staff: int | None = None
 
 
 @dataclass(slots=True)
@@ -52,6 +56,7 @@ class DirectionItem(MeasureItem):
     placement: str | None = None
     voice: int | None = None
     offset: Fraction | None = None
+    staff: int | None = None
 
 
 @dataclass(slots=True)
@@ -74,6 +79,7 @@ class Note:
     tuplet_normal: int | None = None
     measure_rest: bool = False
     stem: str | None = None
+    staff: int | None = None
 
 
 @dataclass(slots=True)
@@ -141,6 +147,19 @@ class Part:
     name: str
     measures: list[Measure]
     voices: list[VoiceCount] = field(default_factory=list)
+    abbreviation: str | None = None
+    staves: int = 1
+
+
+@dataclass(slots=True)
+class PartGroup:
+    """Parts ``first``..``last`` (indexes into ``Score.parts``) shown with a bracket."""
+
+    first: int
+    last: int
+    symbol: str
+    name: str | None = None
+    abbreviation: str | None = None
 
 
 @dataclass(slots=True)
@@ -150,6 +169,7 @@ class Score:
     parts: list[Part]
     warnings: list[str] = field(default_factory=list)
     issues: list[Issue] = field(default_factory=list)
+    part_groups: list[PartGroup] = field(default_factory=list)
 
     @property
     def is_empty(self) -> bool:

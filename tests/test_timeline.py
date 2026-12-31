@@ -13,6 +13,7 @@ from pathlib import Path
 
 import pytest
 
+from conftest import validate_musicxml
 from ly_to_musicxml import cli
 from ly_to_musicxml.timeline import _clef, _key_mode, split_shapes
 
@@ -25,6 +26,7 @@ def convert(fixture: Path, tmp_path: Path, lilypond: Path) -> tuple[etree.Elemen
     report_path = tmp_path / "report.json"
     status = cli.main([str(fixture), "-o", str(out), "--report", str(report_path), "--lilypond-bin", str(lilypond)])
     assert status == cli.EXIT_OK
+    validate_musicxml(out)
     return etree.parse(out).getroot(), json.loads(report_path.read_text(encoding="utf-8"))
 
 
@@ -156,12 +158,6 @@ def test_what_is_not_printed_is_reported_or_left_out(lilypond, tmp_path):
     assert any(w["kind"] == "unsupported-node" and "percent" in w["message"] for w in report["warnings"])
 
 
-def test_staff_changes_stay_on_the_voices_staff_with_a_warning(lilypond, tmp_path):
-    root, report = convert(TIMELINE / "cross-staff.ly", tmp_path, lilypond)
-    assert [n.findtext("pitch/step") for n in root.iter("note")] == ["C", "B", "A", "G"]
-    assert [w["kind"] for w in report["warnings"]] == ["staff-change"]
-
-
 # -- the quartet (11.2) -----------------------------------------------------------
 
 
@@ -208,6 +204,7 @@ def test_quartet_notes_match_the_previous_converter(lilypond, tmp_path):
     assert [p.name for p in written[1:]] == [p.name for p in expected[1:]]
     total = 0
     for old, new in zip(expected, written):
+        validate_musicxml(new)
         a, b = note_sequence(old), note_sequence(new)
         assert a == b, old.name
         total += sum(len(v) for v in a.values())
