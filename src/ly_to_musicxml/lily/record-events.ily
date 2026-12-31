@@ -363,7 +363,7 @@
 #(define recorder-score-count 0)
 
 #(define (recorder-layout-of score)
-   (let ((own (filter (lambda (od) (ly:output-def-lookup od 'is-layout #f))
+   (let ((own (filter (lambda (od) (eq? (ly:output-def-lookup od 'output-def-kind #f) 'layout))
                       (ly:score-output-defs score))))
      (if (pair? own) (car own) (ly:parser-lookup '$defaultlayout))))
 
@@ -396,7 +396,7 @@
       `((rec . score-start) (score . ,recorder-score-count) (book . ,book-index)
         (score-in-book . ,score-in-book)
         (header . ,(recorder-header-fields (ly:score-header score)))
-        (outputs . ,(map (lambda (od) (if (ly:output-def-lookup od 'is-layout #f) 'layout 'other))
+        (outputs . ,(map (lambda (od) (or (ly:output-def-lookup od 'output-def-kind #f) 'other))
                          (ly:score-output-defs score)))))
      (recorder-write! `((rec . tree) (score . ,recorder-score-count) (items . ,inventory)))
      ;; A score with no length has nothing to translate; LilyPond would only warn.

@@ -11,6 +11,7 @@ The converter now records LilyPond's own events while LilyPond processes each sc
 - **Figured bass**, with accidentals, slashes, brackets and continuation lines.
 - **Repeats** as repeat signs and endings (also set by hand with `repeatCommands`), including inside measures; `--unfold-repeats`.
 - **Clefs** from LilyPond's clef properties, all clefs; **nested tuplets** with notations per level; **ornaments**, trill lines and **grace notes**.
+- **Report:** each output says whether its score has a `\midi` block (`midi`), so MIDI files can be paired with outputs.
 - **Old sources:** `--convert-ly`, `--keep-converted`, `--assume-version`.
 - **Packaging:** runs from an installed wheel; LilyPond from `--lilypond-bin`, `LY_TO_MUSICXML_LILYPOND_BIN` or `PATH`, with no machine-specific default; `--expect-lilypond-version`. python-ly's GPL export helper is no longer used.
 - **Fixes:** the header listed `encoding` before `creator`, so files with a composer were invalid MusicXML; voices that changed context after `<< >>` were only right by accident; the sign of `clef-octave-change` for `treble_8`.

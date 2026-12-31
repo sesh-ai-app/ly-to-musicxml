@@ -231,6 +231,8 @@ class Score:
     warnings: list[str] = field(default_factory=list)
     issues: list[Issue] = field(default_factory=list)
     part_groups: list[PartGroup] = field(default_factory=list)
+    # Whether the score has a \midi block, so LilyPond writes a MIDI file for it.
+    midi: bool = False
 
     @property
     def is_empty(self) -> bool:

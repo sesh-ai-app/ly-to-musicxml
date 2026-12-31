@@ -570,6 +570,7 @@ class ScoreBuilder:
             warnings=self.warnings,
             issues=self.issues,
             part_groups=self.part_groups(parts, index_of),
+            midi="midi" in self.r.outputs,
         )
 
     def part_groups(self, parts: list[PartBuild], index_of: dict[str, int]) -> list[PartGroup]:
