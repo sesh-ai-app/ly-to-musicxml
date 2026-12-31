@@ -83,6 +83,8 @@ def _append_part(root: etree.Element, part: Part) -> None:
         measure_elem = etree.SubElement(part_elem, "measure", number=str(measure.number))
         if measure.implicit:
             measure_elem.set("implicit", "yes")
+        if measure.left is not None:
+            _append_barline(measure_elem, measure.left)
         index = 0
         opening: list[AttributesItem] = []
         opening_directions: list[DirectionItem] = []
@@ -130,10 +132,14 @@ def _append_part(root: etree.Element, part: Part) -> None:
 
             _append_measure_item(measure_elem, item, current_divisions)
             index += 1
+        right = measure.right
         if measure.right_barline:
-            barline = etree.SubElement(measure_elem, "barline", location="right")
-            style = etree.SubElement(barline, "bar-style")
-            style.text = measure.right_barline
+            right = right or BarlineItem()
+            if right.style is None:
+                right.style = measure.right_barline
+        if right is not None:
+            right.location = "right"
+            _append_barline(measure_elem, right)
 
 
 def _append_measure_item(measure_elem: etree.Element, item: MeasureItem, divisions: int) -> None:
@@ -177,6 +183,7 @@ def _append_measure_item(measure_elem: etree.Element, item: MeasureItem, divisio
             etree.SubElement(figured, "duration").text = str(int(item.duration * 4 * divisions))
         return
     if isinstance(item, BarlineItem):
+        _append_barline(measure_elem, item)
         return
     raise TypeError(f"Unsupported measure item: {type(item)!r}")
 
@@ -419,6 +426,23 @@ def _append_note_notations(note_elem: etree.Element, note: Note) -> None:
     if note.fermata:
         fermata = etree.SubElement(notations, "fermata")
         fermata.text = "normal"
+
+def _append_barline(measure_elem: etree.Element, item: BarlineItem) -> None:
+    style = item.style
+    if style is None and item.repeat is not None:
+        style = "light-heavy" if item.repeat == "backward" else "heavy-light"
+    barline = etree.SubElement(measure_elem, "barline", location=item.location)
+    if style:
+        etree.SubElement(barline, "bar-style").text = style
+    if item.ending_type is not None:
+        ending = etree.SubElement(barline, "ending", number=item.ending_number or " ", type=item.ending_type)
+        if item.ending_text and item.ending_type == "start":
+            ending.text = item.ending_text
+    if item.repeat is not None:
+        repeat = etree.SubElement(barline, "repeat", direction=item.repeat)
+        if item.times is not None:
+            repeat.set("times", str(item.times))
+
 
 def _append_lyric(note_elem: etree.Element, lyric) -> None:
     element = etree.SubElement(note_elem, "lyric", number=str(lyric.number))

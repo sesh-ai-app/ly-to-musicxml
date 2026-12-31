@@ -19,6 +19,7 @@ as dropped.
 
 from __future__ import annotations
 
+import re
 from bisect import bisect_right
 from collections import defaultdict
 from dataclasses import dataclass, field
@@ -30,6 +31,7 @@ from .events import BookRecords, Context, Record, ScoreRecords, fraction
 from .model import (
     AttributesItem,
     BackupItem,
+    BarlineItem,
     Book,
     DirectionItem,
     Figure,
@@ -86,18 +88,19 @@ QUIET_EVENTS = {
     "extender-event", "hyphen-event", "stanza-event", "completize-extender-event", "key-change-event",
     "bar-event", "breathing-event", "tie-event", "slur-event", "articulation-event", "tempo-change-event",
     "absolute-dynamic-event", "crescendo-event", "decrescendo-event", "text-script-event", "ottava-event",
-    "note-grouping-event", "tuplet-span-event",
+    "note-grouping-event", "tuplet-span-event", "segno-mark-event", "coda-mark-event", "dal-segno-event",
+    "fine-event", "section-event",
 }
 ZERO = Fraction(0)
 
 
-def build_document(books: Iterable[BookRecords], lyrics_language: str | None = None) -> ParsedDocument:
+def build_document(books: Iterable[BookRecords], lyrics_language: str | None = None, unfolded: bool = False) -> ParsedDocument:
     parsed: list[Book] = []
     warnings: list[str] = []
     for book in books:
         scores = []
         for records in book.scores:
-            score = ScoreBuilder(records, book.header, lyrics_language).build()
+            score = ScoreBuilder(records, book.header, lyrics_language, unfolded).build()
             warnings.extend(score.warnings)
             scores.append(score)
         parsed.append(Book(index=book.number, header=_text_header(book.header), scores=scores))
@@ -350,8 +353,9 @@ class StaffBuild:
 
 
 class ScoreBuilder:
-    def __init__(self, records: ScoreRecords, book_header: dict[str, Any], lyrics_language: str | None = None) -> None:
+    def __init__(self, records: ScoreRecords, book_header: dict[str, Any], lyrics_language: str | None = None, unfolded: bool = False) -> None:
         self.r = records
+        self.unfolded = unfolded
         self.lyrics_language = lyrics_language
         # (voice context, moment) -> the first written Note sounding there, and
         # the notes of each voice context in time order, for lyrics.
@@ -359,6 +363,8 @@ class ScoreBuilder:
         self.voice_notes: dict[int, list[tuple[Fraction, Note]]] = defaultdict(list)
         # A note split at barlines: the original note -> its later tied pieces.
         self.continuations: dict[int, list[Note]] = defaultdict(list)
+        self.middle_barlines: dict[str, dict[int, list[Placed]]] = {}
+        self.repeat_marks: list[tuple[Fraction, BarlineItem]] = []
         self.header = {**_text_header(book_header), **_text_header(records.header)}
         self.issues: list[Issue] = []
         self.warnings: list[str] = []
@@ -498,6 +504,10 @@ class ScoreBuilder:
         for build in builds.values():
             self.build_staff(build, voices_by_staff.get(build.number, []))
         self.voices_by_staff = voices_by_staff
+        self.repeat_marks = self.collect_repeats()
+        if self.unfolded and self.repeat_marks:
+            self.warn_once(("manual-repeats",), "other",
+                           "Repeats set with repeatCommands cannot be unfolded; they are written as repeat signs.")
         self.attach_lyrics(lyric_contexts)
         for number in figure_contexts:
             self.attach_figures(number)
@@ -668,8 +678,6 @@ class ScoreBuilder:
             n = int(fraction(p.get("ottava-number")))
             shift = OctaveShift("stop", 8) if n == 0 else OctaveShift("down" if n > 0 else "up", 8 * abs(n))
             self.place(staff, moment, 1, DirectionItem(octave_shift=shift), voice)
-        elif kind in ("volta-repeat-start-event",):
-            self.warn_once(("volta",), "unsupported-node", "Volta repeats are written once, without repeat barlines or endings.", [e], staff.part_id)
         elif kind not in QUIET_EVENTS and kind not in CONTENT_KINDS:
             self.warn_once(("event", kind), "unsupported-attachment", f"Event '{kind}' is not converted.", [e], staff.part_id)
 
@@ -825,6 +833,108 @@ class ScoreBuilder:
             [e], staff.part_id,
         )
         return staff.staff_number
+
+    # -- repeats --
+
+    @staticmethod
+    def volta_text(numbers: list[int], threshold: int = 3) -> str:
+        """The label LilyPond prints over an ending (volta-bracket-interface::calc-text):
+        "1.", or ranges such as "1.–3." from three numbers on, joined by thin spaces."""
+
+        ranges: list[list[int]] = []
+        for n in sorted(numbers):
+            if ranges and n == ranges[-1][-1] + 1:
+                ranges[-1].append(n)
+            else:
+                ranges.append([n])
+        parts = []
+        for r in ranges:
+            if len(r) >= threshold:
+                parts.append(f"{r[0]}.\u2013{r[-1]}.")
+            else:
+                parts.append("\u2009".join(f"{n}." for n in r))
+        return "\u2009".join(parts)
+
+    def collect_repeats(self) -> list[tuple[Fraction, BarlineItem]]:
+        """Repeat signs and endings, for every part (Requirement 7.1, 7.2). They come
+        from ``repeatCommands`` (set by ``\\repeat volta`` and by hand) and from
+        the volta brackets of ``\\alternative``. Closing marks (backward repeat,
+        end of an ending) are listed before opening ones at the same moment."""
+
+        closes: dict[Fraction, BarlineItem] = {}
+        opens: dict[Fraction, BarlineItem] = {}
+        seen: set[tuple] = set()
+
+        def at(table: dict, moment: Fraction) -> BarlineItem:
+            return table.setdefault(moment, BarlineItem())
+
+        for p in sorted(self.r.properties, key=lambda p: (p.moment.main, p.index)):
+            if p.kind != "repeatCommands" or not isinstance(p.props.get("value"), list):
+                continue
+            m = p.moment.main
+            for command in p.props["value"]:
+                if not isinstance(command, list) or not command:
+                    continue
+                name, args = command[0], command[1:]
+                key = (m, name, json_key(args))
+                if key in seen:
+                    continue
+                seen.add(key)
+                if name == "start-repeat":
+                    at(opens, m).repeat = "forward"
+                elif name == "end-repeat":
+                    mark = at(closes, m)
+                    mark.repeat = "backward"
+                    if args and isinstance(args[0], int) and not isinstance(args[0], bool):
+                        mark.times = args[0] + 1
+                elif name == "volta" and args:
+                    if args[0] is False:
+                        at(closes, m).ending_type = "stop?"
+                    else:
+                        text = str(args[0])
+                        numbers = [int(n) for n in re.findall(r"\d+", text)]
+                        mark = at(opens, m)
+                        mark.ending_type, mark.ending_text = "start", text
+                        mark.ending_number = ", ".join(str(n) for n in numbers) or " "
+        for e in sorted(self.r.events, key=lambda e: (e.moment.main, e.index)):
+            if e.kind != "volta-span-event":
+                continue
+            m = e.moment.main
+            numbers = [int(n) for n in e.props.get("volta-numbers") or [] if isinstance(n, int)]
+            direction = int(fraction(e.props.get("span-direction")))
+            key = (m, "span", direction, tuple(numbers))
+            if key in seen:
+                continue
+            seen.add(key)
+            if direction == -1:
+                mark = at(opens, m)
+                mark.ending_type, mark.ending_text = "start", self.volta_text(numbers)
+                mark.ending_number = ", ".join(str(n) for n in numbers) or " "
+            else:
+                mark = at(closes, m)
+                mark.ending_type = "stop?"
+                mark.ending_number = ", ".join(str(n) for n in numbers) or None
+        # An ending that ends with a backward repeat is closed with a hook ("stop");
+        # the last one, with no repeat after it, is open ("discontinue").
+        open_number: str | None = None
+        marks: list[tuple[Fraction, BarlineItem]] = []
+        for m in sorted(set(closes) | set(opens)):
+            close = closes.get(m)
+            if close is not None:
+                if close.ending_type == "stop?":
+                    close.ending_type = "stop" if close.repeat == "backward" else "discontinue"
+                    close.ending_number = close.ending_number or open_number or " "
+                    open_number = None
+                marks.append((m, close))
+            mark = opens.get(m)
+            if mark is not None:
+                if mark.ending_type == "start":
+                    open_number = mark.ending_number
+                if mark.repeat == "forward" and m == 0:
+                    mark.repeat = None  # not printed at the start of the piece
+                if mark.repeat or mark.ending_type:
+                    marks.append((m, mark))
+        return marks
 
     # -- figured bass --
 
@@ -1195,6 +1305,8 @@ class ScoreBuilder:
             )
             self.warnings.append(message)
             self.issues.append(Issue(kind="not-translated", message=message, origin=missing[0].origin, node=missing[0].kind, counts=counts))
+        if "SegnoRepeatedMusic" in self.markers and not self.unfolded:
+            self.warn_once(("segno",), "unsupported-node", "\\repeat segno is written once, without segno, coda or D.S. signs.")
         for marker, name in (("PercentRepeatedMusic", "percent"), ("TremoloRepeatedMusic", "tremolo")):
             if marker in self.markers:
                 self.warn_once(("unfolded", name), "unsupported-node", f"\\repeat {name} is written unfolded.")
@@ -1227,6 +1339,10 @@ class ScoreBuilder:
             start, end = grid.bounds(index)
             divisions = _lcm(divisions, ((end - start) * 4).denominator)
 
+        self.middle_barlines[part.part_id] = defaultdict(list)
+        self.place_repeats(part, [Measure(number=i + 1) for i in range(last + 1)], last, middle_only=True)
+        for index, placed_bars in self.middle_barlines[part.part_id].items():
+            others[index].extend(placed_bars)
         measures = []
         for index in range(last + 1):
             measure = Measure(number=index + 1, implicit=index == 0 and grid.pickup)
@@ -1243,7 +1359,43 @@ class ScoreBuilder:
                 index -= 1
             if index <= last:
                 measures[index].right_barline = style
+        self.place_repeats(part, measures, last)
         return measures
+
+    def place_repeats(self, part: PartBuild, measures: list[Measure], last: int, middle_only: bool = False) -> None:
+        """Opening marks at a barline go on the left of the measure after it,
+        closing marks on the right of the measure before it. A mark inside a
+        measure is a middle barline at its moment (Requirement 7.5)."""
+
+        grid = self.grid
+        for moment, mark in self.repeat_marks:
+            index = min(grid.index(moment), last)
+            start, end = grid.bounds(index)
+            closing = mark.repeat == "backward" or mark.ending_type in ("stop", "discontinue")
+            item = BarlineItem()
+            item.merge(mark)
+            inside = start < moment < end
+            if middle_only != inside:
+                continue
+            if closing and moment == start and index > 0:
+                item.location = "right"
+                target = measures[index - 1]
+                target.right = target.right or BarlineItem()
+                target.right.merge(item)
+            elif closing and moment >= end:
+                item.location = "right"
+                target = measures[index]
+                target.right = target.right or BarlineItem()
+                target.right.merge(item)
+            elif not closing and moment == start:
+                item.location = "left"
+                target = measures[index]
+                target.left = target.left or BarlineItem(location="left")
+                target.left.merge(item)
+            else:
+                item.location = "middle"
+                self.seq += 1
+                self.middle_barlines[part.part_id][index].append(Placed(moment, 0 if closing else 1, self.seq, item))
 
     def merge_shared(self, part: PartBuild, others: list[Placed]) -> list[Placed]:
         """In a part with several staves, a key or time that every staff has at
@@ -1285,6 +1437,13 @@ class ScoreBuilder:
         assigned: dict[int, list[Placed]] = defaultdict(list)
         loose_figures: list[Placed] = []
         for p in sorted(others, key=lambda p: (p.moment, p.order, p.seq)):
+            if isinstance(p.item, BarlineItem):
+                free = [v for v in numbers if not inside_note(v, p.moment)]
+                if free:
+                    assigned[free[0]].append(p)
+                else:
+                    loose_figures.append(p)
+                continue
             if isinstance(p.item, FiguredBassItem):
                 # Before the bass note that starts with it (the lowest such voice),
                 # otherwise in a pass of its own after the voices.
@@ -1367,6 +1526,12 @@ class ScoreBuilder:
             items.append(p.item)
         if t < end:
             items.append(ForwardItem(duration=end - t, voice=None))
+
+
+def json_key(value: Any) -> str:
+    import json
+
+    return json.dumps(value, sort_keys=True, default=str)
 
 
 def scale_of(record: Record) -> Fraction:

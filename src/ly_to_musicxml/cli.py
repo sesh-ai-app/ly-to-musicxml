@@ -40,6 +40,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="BCP 47 language tag (for example de or la) written as xml:lang on every lyric syllable.",
     )
     parser.add_argument(
+        "--unfold-repeats",
+        action="store_true",
+        help="Write every repeat unfolded, as LilyPond's \\unfoldRepeats does (for comparing with MIDI).",
+    )
+    parser.add_argument(
         "--report",
         metavar="PATH",
         help="Write the Conversion_Report (JSON) to PATH, also when the conversion fails.",
@@ -71,6 +76,7 @@ def main(argv: list[str] | None = None) -> int:
             lilypond_bin=args.lilypond_bin,
             expect_lilypond_version=args.expect_lilypond_version,
             lyrics_language=args.lyrics_language,
+            unfold_repeats=args.unfold_repeats,
         )
     except LilyPondError as exc:
         print(str(exc), file=sys.stderr)
