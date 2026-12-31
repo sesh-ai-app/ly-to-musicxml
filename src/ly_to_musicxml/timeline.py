@@ -13,8 +13,8 @@ the contexts were created, so the main line keeps voice 1 through a
 with ``backup`` between them, and each voice is padded with ``forward`` so its
 durations add up to the measure. Lyrics (task F8) are attached to the note LilyPond sets each syllable under: the
 note in the associated voice that starts at the syllable's moment. Figured bass (task F9)
-is written in the part of the staff it accompanies. Grace notes are still reported
-as dropped.
+is written in the part of the staff it accompanies. Grace notes (task F13) are
+written before their main note, without a duration.
 """
 
 from __future__ import annotations
@@ -63,8 +63,40 @@ STANDARD_DYNAMICS = {
     "mp", "mf", "sf", "sfp", "sfpp", "fp", "rf", "rfz", "sfz", "sffz", "fz",
 }
 BARLINE_STYLES = {"|.": "light-heavy", "||": "light-light", ".|": "heavy-light", "|": "regular", ".": "heavy", "!": "dashed", ";": "dotted", "": "none"}
-ARTICULATIONS = {"accent", "staccato", "tenuto", "portato"}
-TECHNICALS = {"upbow", "downbow"}
+# LilyPond script names -> MusicXML (lilypond-conversion Requirement 10.1).
+ARTICULATIONS = {
+    "accent": "accent", "staccato": "staccato", "tenuto": "tenuto", "portato": "detached-legato",
+    "staccatissimo": "staccatissimo", "marcato": "strong-accent", "espressivo": "soft-accent",
+}
+TECHNICALS = {
+    "upbow": "up-bow", "downbow": "down-bow", "flageolet": "harmonic", "open": "open-string",
+    "stopped": "stopped", "thumb": "thumb-position", "snappizzicato": "snap-pizzicato",
+    "lheel": "heel", "rheel": "heel", "ltoe": "toe", "rtoe": "toe",
+}
+FERMATAS = {
+    "fermata": "normal", "shortfermata": "angled", "longfermata": "square",
+    "verylongfermata": "double-square", "veryshortfermata": "double-angled",
+    "henzeshortfermata": "half-curve", "henzelongfermata": "curlew",
+}
+ORNAMENTS: dict[str, tuple[str, dict[str, str]]] = {
+    "trill": ("trill-mark", {}),
+    "prall": ("inverted-mordent", {}),
+    "mordent": ("mordent", {}),
+    "turn": ("turn", {}),
+    "reverseturn": ("inverted-turn", {}),
+    "slashturn": ("turn", {"slash": "yes"}),
+    "haydnturn": ("haydn", {}),
+    "prallprall": ("inverted-mordent", {"long": "yes"}),
+    "prallmordent": ("mordent", {"long": "yes"}),
+    "upprall": ("inverted-mordent", {"long": "yes", "approach": "below"}),
+    "downprall": ("inverted-mordent", {"long": "yes", "approach": "above"}),
+    "upmordent": ("mordent", {"long": "yes", "approach": "below"}),
+    "downmordent": ("mordent", {"long": "yes", "approach": "above"}),
+    "pralldown": ("inverted-mordent", {"long": "yes", "departure": "below"}),
+    "prallup": ("inverted-mordent", {"long": "yes", "departure": "above"}),
+    "lineprall": ("inverted-mordent", {"long": "yes", "approach": "above"}),
+}
+ACCIDENTAL_NAMES = {Fraction(1, 2): "sharp", Fraction(-1, 2): "flat", Fraction(1): "double-sharp", Fraction(-1): "flat-flat"}
 
 STAFF_TYPES = {"Staff", "RhythmicStaff", "TabStaff", "DrumStaff"}
 SINGLE_PART_GROUPS = {"PianoStaff", "GrandStaff"}
@@ -88,7 +120,7 @@ QUIET_EVENTS = {
     "extender-event", "hyphen-event", "stanza-event", "completize-extender-event", "key-change-event",
     "bar-event", "breathing-event", "tie-event", "slur-event", "articulation-event", "tempo-change-event",
     "absolute-dynamic-event", "crescendo-event", "decrescendo-event", "text-script-event", "ottava-event",
-    "note-grouping-event", "tuplet-span-event", "segno-mark-event", "coda-mark-event", "dal-segno-event",
+    "note-grouping-event", "tuplet-span-event", "trill-span-event", "segno-mark-event", "coda-mark-event", "dal-segno-event",
     "fine-event", "section-event",
 }
 ZERO = Fraction(0)
@@ -705,26 +737,25 @@ class ScoreBuilder:
     def write_voice(self, staff: StaffBuild, voices: list[int], number: int = 1) -> None:
         part = staff.part_id
         events = sorted((e for v in voices for e in self.by_ctx[v]), key=lambda e: (e.moment.key(), e.index))
-        graces = [e for e in events if e.moment.is_grace and e.kind in CONTENT_KINDS]
-        if graces:
-            groups: dict[Fraction, list[Record]] = defaultdict(list)
-            for e in graces:
-                groups[e.moment.main].append(e)
-            for moment, group in groups.items():
-                self.issue("unsupported-node", f"Grace notes in {part} are not converted yet.", group, part=part, dropped=True)
-
-        groups: dict[Fraction, list[Record]] = defaultdict(list)
+        groups: dict[tuple[Fraction, Fraction], list[Record]] = defaultdict(list)
         for e in events:
-            if not e.moment.is_grace:
-                groups[e.moment.main].append(e)
-        moments = sorted(groups)
+            groups[e.moment.key()].append(e)
+        keys = sorted(groups)
         active_ties: set[tuple] = set()
         slur_stack: list[int] = []
         tuplets: list[int] = []  # numbers of the open tuplets, outermost first
+        trill_open = False
         last_group: NoteGroupItem | None = None
         cursor = None
-        for moment in moments:
-            group = groups[moment]
+        for key in keys:
+            group = groups[key]
+            moment, is_grace = key[0], key[1] != 0
+            # A trill line that stops here ended with the previous note.
+            for e in group:
+                if e.kind == "trill-span-event" and fraction(e.props.get("span-direction")) == 1 and trill_open:
+                    trill_open = False
+                    if last_group is not None and last_group.notes:
+                        last_group.notes[0].ornaments.append(("wavy-line", {"type": "stop", "number": "1"}))
             # A tuplet that stops here ended with the previous note.
             for e in group:
                 if e.kind == "tuplet-span-event" and fraction(e.props.get("span-direction")) == 1 and tuplets:
@@ -754,9 +785,12 @@ class ScoreBuilder:
             for extra in rests[1:] if not notes else []:
                 self.issue("other", f"Two rests start together in one voice of {part}; one was dropped.", [extra], part=part, dropped=True)
             length = max(e.duration for e in members)
-            if cursor is not None and moment < cursor:
+            if is_grace:
+                pass
+            elif cursor is not None and moment < cursor:
                 self.warn_once(("overlap", moment, part), "measure-overfilled", f"Notes overlap in one voice of {part} at measure {self.grid.number(moment)}.", members, part)
-            cursor = max(cursor or ZERO, moment + length)
+            if not is_grace:
+                cursor = max(cursor or ZERO, moment + length)
 
             # attachments carried by the group (chord-level) and by each note
             tie_all = any(e.kind == "tie-event" for e in group)
@@ -765,7 +799,7 @@ class ScoreBuilder:
             group_arts = [str(e.props.get("articulation-type")) for e in group if e.kind == "articulation-event"]
 
             first = members[0]
-            if first.kind == "multi-measure-rest-event":
+            if first.kind == "multi-measure-rest-event" and not is_grace:
                 self.place_measure_rests(staff, moment, length, number)
                 for e in members:
                     self.status[e.index] = "written"
@@ -786,6 +820,8 @@ class ScoreBuilder:
                     voice=number,
                     stem={1: "up", -1: "down"}.get(e.stem) if e.kind == "note-event" else None,
                     staff=self.note_staff(staff, e),
+                    grace=is_grace,
+                    grace_slash=is_grace and e.flag_stroke == "grace",
                 )
                 if scale != 1:
                     note.tuplet_actual, note.tuplet_normal = scale.denominator, scale.numerator
@@ -797,10 +833,20 @@ class ScoreBuilder:
                         self.articulation(note, str(a.get("type")), e, part)
                 built.append(note)
                 self.status[e.index] = "written"
-                if is_note and (e.ctx, moment) not in self.note_at:
+                if is_note and not is_grace and (e.ctx, moment) not in self.note_at:
                     self.note_at[(e.ctx, moment)] = note
             for art in group_arts:
                 self.articulation(built[0], art, group[0], part)
+            for e in group:
+                if e.kind == "trill-span-event" and fraction(e.props.get("span-direction")) == -1:
+                    built[0].ornaments.append(("trill-mark", {}))
+                    built[0].ornaments.append(("wavy-line", {"type": "start", "number": "1"}))
+                    trill_open = True
+                    aux = e.props.get("pitch")
+                    if isinstance(aux, dict):
+                        name = ACCIDENTAL_NAMES.get(fraction(aux.get("alter")))
+                        if name:
+                            built[0].accidental_marks.append(name)
             for e in group:
                 if e.kind == "tuplet-span-event" and fraction(e.props.get("span-direction")) == -1:
                     numerator, denominator = e.props.get("numerator"), e.props.get("denominator")
@@ -830,6 +876,11 @@ class ScoreBuilder:
                         active_ties.add(key)
                     else:
                         active_ties.discard(key)
+            if is_grace:
+                group_item = NoteGroupItem(notes=built, duration=ZERO)
+                self.place(staff, moment, 2, group_item, number)
+                last_group = group_item
+                continue
             last_group = self.place_notes(staff, moment, length, built, scale_of(members[0]), number)
 
     def note_staff(self, staff: StaffBuild, e: Record) -> int | None:
@@ -1216,13 +1267,17 @@ class ScoreBuilder:
 
     def articulation(self, note: Note, kind: str, record: Record, part: str) -> None:
         if kind in ARTICULATIONS:
-            if kind not in note.articulations:
-                note.articulations.append(kind)
+            if ARTICULATIONS[kind] not in note.articulations:
+                note.articulations.append(ARTICULATIONS[kind])
         elif kind in TECHNICALS:
-            if kind not in note.technicals:
-                note.technicals.append(kind)
-        elif kind == "fermata":
+            if TECHNICALS[kind] not in note.technicals:
+                note.technicals.append(TECHNICALS[kind])
+        elif kind in FERMATAS:
             note.fermata = True
+            note.fermata_shape = FERMATAS[kind]
+        elif kind in ORNAMENTS:
+            name, attributes = ORNAMENTS[kind]
+            note.ornaments.append((name, dict(attributes)))
         else:
             self.warn_once(("articulation", kind), "unsupported-attachment", f"Articulation '{kind}' is not converted.", [record], part)
 

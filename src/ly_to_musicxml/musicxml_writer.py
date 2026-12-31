@@ -320,6 +320,10 @@ def _append_note_group(measure_elem: etree.Element, item: NoteGroupItem, divisio
 
 def _append_note(measure_elem: etree.Element, note: Note, divisions: int, is_chord: bool) -> None:
     note_elem = etree.SubElement(measure_elem, "note")
+    if note.grace:
+        grace = etree.SubElement(note_elem, "grace")
+        if note.grace_slash:
+            grace.set("slash", "yes")
     if is_chord:
         etree.SubElement(note_elem, "chord")
 
@@ -330,8 +334,9 @@ def _append_note(measure_elem: etree.Element, note: Note, divisions: int, is_cho
     else:
         _append_pitch(note_elem, note.pitch)
 
-    duration = etree.SubElement(note_elem, "duration")
-    duration.text = str(int(note.duration * 4 * divisions))
+    if not note.grace:
+        duration = etree.SubElement(note_elem, "duration")
+        duration.text = str(int(note.duration * 4 * divisions))
 
     if note.tie_stop:
         etree.SubElement(note_elem, "tie", type="stop")
@@ -394,6 +399,8 @@ def _append_note_notations(note_elem: etree.Element, note: Note) -> None:
             note.breath_mark,
             note.tuplet_starts,
             note.tuplet_stops,
+            note.ornaments,
+            note.accidental_marks,
         ]
     )
     if not needs_notations:
@@ -418,25 +425,29 @@ def _append_note_notations(note_elem: etree.Element, note: Note) -> None:
             etree.SubElement(etree.SubElement(tuplet, "tuplet-actual"), "tuplet-number").text = str(actual)
             etree.SubElement(etree.SubElement(tuplet, "tuplet-normal"), "tuplet-number").text = str(normal)
 
-    if note.articulations or note.breath_mark:
-        articulations = etree.SubElement(notations, "articulations")
-        for articulation in note.articulations:
-            if articulation == "portato":
-                other = etree.SubElement(articulations, "other-articulation")
-                other.text = "portato"
-            else:
-                etree.SubElement(articulations, articulation)
-        if note.breath_mark:
-            etree.SubElement(articulations, "breath-mark")
+    if note.ornaments or note.accidental_marks:
+        ornaments = etree.SubElement(notations, "ornaments")
+        for name, attributes in note.ornaments:
+            etree.SubElement(ornaments, name, **attributes)
+        for accidental in note.accidental_marks:
+            etree.SubElement(ornaments, "accidental-mark", placement="above").text = accidental
 
     if note.technicals:
         technical = etree.SubElement(notations, "technical")
         for technical_name in note.technicals:
-            etree.SubElement(technical, technical_name.replace("upbow", "up-bow").replace("downbow", "down-bow"))
+            etree.SubElement(technical, technical_name)
+
+    if note.articulations or note.breath_mark:
+        articulations = etree.SubElement(notations, "articulations")
+        for articulation in note.articulations:
+            etree.SubElement(articulations, articulation)
+        if note.breath_mark:
+            etree.SubElement(articulations, "breath-mark")
 
     if note.fermata:
         fermata = etree.SubElement(notations, "fermata")
-        fermata.text = "normal"
+        fermata.text = note.fermata_shape
+
 
 def _append_barline(measure_elem: etree.Element, item: BarlineItem) -> None:
     style = item.style
