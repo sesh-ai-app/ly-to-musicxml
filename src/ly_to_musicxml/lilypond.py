@@ -86,6 +86,7 @@ def record_events(
     lilypond_bin: str | Path | None = None,
     *,
     expect_lilypond_version: str | None = None,
+    unfold_repeats: bool = False,
 ) -> RecordingResult:
     score_path = Path(input_path).expanduser().resolve()
     if not score_path.exists():
@@ -100,7 +101,7 @@ def record_events(
         temp_dir = Path(temp_dir_str)
         records_path = temp_dir / "events.jsonl"
         wrapper_path = temp_dir / "record-wrapper.ly"
-        wrapper_path.write_text(_build_wrapper_source(score_path, records_path, version), encoding="utf-8")
+        wrapper_path.write_text(_build_wrapper_source(score_path, records_path, version, unfold_repeats), encoding="utf-8")
 
         command = (
             str(lilypond_path),
@@ -137,12 +138,13 @@ def record_events(
     )
 
 
-def _build_wrapper_source(score_path: Path, records_path: Path, version: str) -> str:
+def _build_wrapper_source(score_path: Path, records_path: Path, version: str, unfold_repeats: bool = False) -> str:
     return textwrap.dedent(
         f"""\
         \\version "{version}"
 
         #(define recorder-output-path "{_scheme_path_literal(records_path)}")
+        #(define recorder-unfold-all {"#t" if unfold_repeats else "#f"})
         \\include "{_scheme_path_literal(RECORDER)}"
         #(ly:parser-define! 'toplevel-book-handler recorder-book-handler)
 

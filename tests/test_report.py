@@ -72,18 +72,14 @@ def test_clean_score_has_no_dropped_music(lilypond, fixtures, tmp_path):
     assert report["outputs"][0]["parts"][0]["voices"] == [{"staff": 1, "found": 1, "written": 1}]
 
 
-def test_volta_notes_are_written_once_with_a_warning(lilypond, fixtures, tmp_path):
-    """Volta repeats are written once (repeat notation comes in F10); nothing is dropped."""
+def test_volta_repeats_are_written_as_repeat_signs(lilypond, fixtures, tmp_path):
+    import xml.etree.ElementTree as etree
 
-    fixture = fixtures / "report" / "volta.ly"
-    status, report = run(fixture, tmp_path, "--strict", "--lilypond-bin", str(lilypond))
+    status, report = run(fixtures / "report" / "volta.ly", tmp_path, "--strict", "--lilypond-bin", str(lilypond))
     assert status == cli.EXIT_OK
-    assert report["dropped"] == []
-    [warning] = [w for w in report["warnings"] if w["kind"] == "unsupported-node"]
-    assert "Volta" in warning["message"]
-    assert warning["origin"]["file"] == str(fixture.resolve())
-    assert warning["origin"]["line"] == 5
-    assert (warning["book"], warning["score"], warning["part"], warning["measure"]) == (1, 1, "P1", 1)
+    assert report["dropped"] == [] and report["warnings"] == []
+    repeats = [r.get("direction") for r in etree.parse(tmp_path / "out.musicxml").getroot().iter("repeat")]
+    assert repeats == ["forward", "backward"]
 
 
 def test_strict_exits_3_and_still_writes_the_report(lilypond, fixtures, tmp_path):

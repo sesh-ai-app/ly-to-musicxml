@@ -223,6 +223,24 @@
    (hash-clear! recorder-pending)
    (set! recorder-pending-order '()))
 
+%% repeatCommands is a list of commands, each a symbol or (symbol args...).
+%% Each is written as a list whose first item is the command's name as a string,
+%% so the JSON keeps every command in order.
+#(define (recorder-repeat-commands v)
+   (if (list? v)
+       (map (lambda (cmd)
+              (let ((arg (lambda (a)
+                           (cond ((markup? a) (or (recorder-text a) ""))
+                                 ((boolean? a) a)
+                                 ((number? a) a)
+                                 ((and (list? a) (every number? a)) a)
+                                 (else (format #f "~a" a))))))
+                (if (pair? cmd)
+                    (cons (symbol->string (car cmd)) (map arg (cdr cmd)))
+                    (list (format #f "~a" cmd)))))
+            v)
+       '()))
+
 #(define (make-event-recorder context)
    (let ((seen '()))
      (define (check-properties)
@@ -236,7 +254,9 @@
                       (set! seen (assq-set! seen sym v))
                       (recorder-write!
                        (append `((rec . property) (name . ,sym)
-                                 (value . ,(recorder-property-value v)))
+                                 (value . ,(if (eq? sym 'repeatCommands)
+                                               (recorder-repeat-commands v)
+                                               (recorder-property-value v))))
                                (recorder-where context))))))))
         recorder-watched-properties))
      (make-engraver
@@ -309,7 +329,7 @@
 %% Constructs the converter reports by name; listed in the inventory as markers.
 #(define recorder-marker-kinds
    '(AutoChangeMusic PartCombineMusic GraceMusic VoltaRepeatedMusic
-     PercentRepeatedMusic TremoloRepeatedMusic))
+     PercentRepeatedMusic TremoloRepeatedMusic SegnoRepeatedMusic))
 
 #(define (recorder-inventory music)
    (let ((items '()))
@@ -323,6 +343,22 @@
              (walk (ly:music-property m 'element #f))
              (for-each walk (ly:music-property m 'elements '())))))
      (reverse items)))
+
+%% Unfold repeats in a copy of a score's music. The parser stores each
+%% container's length, so after unfolding, the stored lengths of the containers
+%% around a repeat are too short; they are removed so LilyPond recomputes them.
+%% (\unfoldRepeats itself runs while parsing, before any length is stored.)
+#(define (recorder-unfold types music)
+   (let ((unfolded (unfold-repeats types (ly:music-deep-copy music))))
+     (let walk ((m unfolded))
+       (if (ly:music? m)
+           (let ((e (ly:music-property m 'element #f))
+                 (es (ly:music-property m 'elements '())))
+             (if (or (ly:music? e) (pair? es))
+                 (ly:music-set-property! m 'length '()))
+             (walk e)
+             (for-each walk es))))
+     unfolded))
 
 #(define recorder-score-count 0)
 
@@ -350,10 +386,12 @@
    ;; Copying the music is slow, so it is done only when such a repeat exists.
    (let* ((source (ly:score-music score))
           (inventory (recorder-inventory source))
-          (music (if (any (lambda (i) (memq (assq-ref i 'kind) '(PercentRepeatedMusic TremoloRepeatedMusic)))
-                          inventory)
-                     (unfold-repeats '(percent tremolo) (ly:music-deep-copy source))
-                     source)))
+          (unfold-all (and (defined? 'recorder-unfold-all) recorder-unfold-all))
+          (music (cond (unfold-all (recorder-unfold '() source))
+                       ((any (lambda (i) (memq (assq-ref i 'kind) '(PercentRepeatedMusic TremoloRepeatedMusic)))
+                             inventory)
+                        (recorder-unfold '(percent tremolo) source))
+                       (else source))))
      (recorder-write!
       `((rec . score-start) (score . ,recorder-score-count) (book . ,book-index)
         (score-in-book . ,score-in-book)

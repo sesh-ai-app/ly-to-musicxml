@@ -80,6 +80,7 @@ class ReportData:
     general_issues: list[Issue] = field(default_factory=list)
     status: str = "converted"
     error: str | None = None
+    unfolded: bool = False
 
 
 def declared_version(path: Path) -> str | None:
@@ -155,7 +156,7 @@ def build_report(data: ReportData) -> dict[str, Any]:
                 "path": str(output.path),
                 "book": output.book,
                 "score": output.score,
-                "unfolded": False,
+                "unfolded": data.unfolded,
                 "parts": [
                     {
                         "id": part.identifier,

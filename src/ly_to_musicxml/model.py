@@ -140,7 +140,22 @@ class BackupItem(MeasureItem):
 
 @dataclass(slots=True)
 class BarlineItem(MeasureItem):
-    style: str
+    """A barline: at the left or right of a measure, or in the middle at the
+    current position. ``repeat`` is "forward" or "backward"; ``ending_type`` is
+    "start", "stop" or "discontinue"."""
+
+    style: str | None = None
+    location: str = "right"
+    repeat: str | None = None
+    times: int | None = None
+    ending_number: str | None = None
+    ending_type: str | None = None
+    ending_text: str | None = None
+
+    def merge(self, other: "BarlineItem") -> None:
+        for name in ("style", "repeat", "times", "ending_number", "ending_type", "ending_text"):
+            if getattr(other, name) is not None:
+                setattr(self, name, getattr(other, name))
 
 
 @dataclass(slots=True)
@@ -149,6 +164,8 @@ class Measure:
     implicit: bool = False
     items: list[MeasureItem] = field(default_factory=list)
     right_barline: str | None = None
+    left: BarlineItem | None = None
+    right: BarlineItem | None = None
 
 
 @dataclass(slots=True)
