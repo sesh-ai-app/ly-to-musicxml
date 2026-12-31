@@ -2,7 +2,7 @@
 
 This directory holds project-specific documentation beyond the top-level README.
 
-Current status: the local source tree, build artifacts, and TestPyPI package have all been manually smoke tested against the project score set.
+Current status: version 0.2.0 of the sesh-ai-app fork. The tests run against LilyPond 2.27.6, convert hand-written snippets for every supported feature, and check every output against the MusicXML schema. The TestPyPI and PyPI notes in `docs/getting-started.md` and `docs/publishing.md` describe upstream's 0.1.1.
 
 ## Contents
 

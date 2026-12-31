@@ -5,7 +5,7 @@ Scope note: this audit covers the converter surface reviewed in this prompt, not
 | File path | Audit status | Date last audited |
 | --- | --- | --- |
 | README.md | audited | 2026-05-02 |
-| pyproject.toml | audited | 2026-04-30 |
+| pyproject.toml | audited | 2026-12-30 |
 | src/ly_to_musicxml/__init__.py | audited | 2026-04-30 |
 | src/ly_to_musicxml/__main__.py | audited | 2026-05-02 |
 | src/ly_to_musicxml/cli.py | audited | 2026-05-02 |
@@ -36,7 +36,7 @@ Documents the compiler-assisted approach, LilyPond binary selection, CLI usage, 
 
 ## pyproject.toml
 
-Provides package metadata and the `ly-to-musicxml` console script entry point. It has been exercised through both local build artifacts and an installed TestPyPI wheel.
+Provides package metadata (version 0.2.0) and the `ly-to-musicxml` console script entry point. The tests build the wheel and convert a score with it installed in a fresh virtual environment.
 
 ## src/ly_to_musicxml/__init__.py
 
