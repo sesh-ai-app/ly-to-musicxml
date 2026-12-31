@@ -50,7 +50,7 @@ py -3.13 -m venv .testpypi-venv
 ly-to-musicxml "input.ly" -o "output.musicxml"
 ```
 
-If LilyPond is not on the expected path, pass it explicitly:
+If LilyPond is not on `PATH`, pass it explicitly:
 
 ```powershell
 ly-to-musicxml "input.ly" -o "output.musicxml" --lilypond-bin "C:\path\to\lilypond.exe"

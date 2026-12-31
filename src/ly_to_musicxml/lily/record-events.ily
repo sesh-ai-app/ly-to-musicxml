@@ -128,10 +128,12 @@
      numerator denominator repeat-count return-count volta-numbers
      alternative-dir alternative-increment tempo-unit metronome-count
      drum-type tremolo-type break-penalty bar-type label measure-length
-     duration grace-slash))
+     duration grace-slash pitch-alist tonic ottava-number))
 
 #(define (recorder-event-value sym v)
-   (cond ((ly:pitch? v) (recorder-pitch v))
+   (cond ((eq? sym 'pitch-alist)
+          (map (lambda (p) (list (car p) (cdr p))) (filter pair? v)))
+         ((ly:pitch? v) (recorder-pitch v))
          ((ly:duration? v) (recorder-duration v))
          ((ly:moment? v) (recorder-moment v))
          ((eq? sym 'text) (recorder-text v))
@@ -182,7 +184,8 @@
      shortInstrumentName instrumentTransposition associatedVoice
      associatedVoiceContext associatedVoiceType stanza repeatCommands
      whichBar ignoreMelismata melismaBusy melismaBusyProperties
-     voiceStemDirection stemDirection))
+     voiceStemDirection stemDirection useBassFigureExtenders
+     figuredBassAlterationDirection figuredBassPlusDirection))
 
 #(define (recorder-property-value v)
    (cond ((ly:pitch? v) (recorder-pitch v))
@@ -209,7 +212,9 @@
              (props . ,(recorder-event-props event))
              (origin . ,(recorder-origin (ly:event-property event 'origin #f)))
              (flag-stroke . ,(let ((f (assq-ref (ly:context-grob-definition context 'Flag) 'stroke-style)))
-                               (and (string? f) f))))
+                               (and (string? f) f)))
+             (stem . ,(let ((d (assq-ref (ly:context-grob-definition context 'Stem) 'direction)))
+                        (and (number? d) (not (zero? d)) d))))
            (recorder-where context)))
 
 #(define (recorder-flush!)
@@ -217,6 +222,24 @@
              (reverse recorder-pending-order))
    (hash-clear! recorder-pending)
    (set! recorder-pending-order '()))
+
+%% repeatCommands is a list of commands, each a symbol or (symbol args...).
+%% Each is written as a list whose first item is the command's name as a string,
+%% so the JSON keeps every command in order.
+#(define (recorder-repeat-commands v)
+   (if (list? v)
+       (map (lambda (cmd)
+              (let ((arg (lambda (a)
+                           (cond ((markup? a) (or (recorder-text a) ""))
+                                 ((boolean? a) a)
+                                 ((number? a) a)
+                                 ((and (list? a) (every number? a)) a)
+                                 (else (format #f "~a" a))))))
+                (if (pair? cmd)
+                    (cons (symbol->string (car cmd)) (map arg (cdr cmd)))
+                    (list (format #f "~a" cmd)))))
+            v)
+       '()))
 
 #(define (make-event-recorder context)
    (let ((seen '()))
@@ -231,7 +254,9 @@
                       (set! seen (assq-set! seen sym v))
                       (recorder-write!
                        (append `((rec . property) (name . ,sym)
-                                 (value . ,(recorder-property-value v)))
+                                 (value . ,(if (eq? sym 'repeatCommands)
+                                               (recorder-repeat-commands v)
+                                               (recorder-property-value v))))
                                (recorder-where context))))))))
         recorder-watched-properties))
      (make-engraver
@@ -251,9 +276,11 @@
           (if (not held) (set! recorder-pending-order (cons event recorder-pending-order)))
           (if (or (not held) (> depth (car held)))
               (hashq-set! recorder-pending event (cons depth context))))))
+      ;; Properties are read when the time step ends: process-music does not
+      ;; run under skipTypesetting, but this does.
       ((stop-translation-timestep engraver)
+       (check-properties)
        (if (eq? (ly:context-name context) 'Score) (recorder-flush!)))
-      ((process-music engraver) (check-properties))
       ((finalize engraver)
        (recorder-write!
         (append `((rec . context-end) (context . ,(recorder-context-ref context)))
@@ -292,19 +319,24 @@
 %%
 %% The including file sets this as the book handler. For each score of each
 %% book and bookpart it writes a `score-start` record, an inventory of the
-%% source items in the score's music before translation (`tree`), and then runs
-%% only the translation step, with the score's own layout or the default one.
-%% Nothing is laid out or printed.
+%% source items in the score's music before translation (`tree`), and then
+%% processes the score with its own layout or the default one. The wrapper runs
+%% LilyPond with -dno-print-pages, so nothing is printed.
 
 #(define recorder-inventory-kinds
    '(NoteEvent RestEvent MultiMeasureRestEvent LyricEvent BassFigureEvent))
+
+%% Constructs the converter reports by name; listed in the inventory as markers.
+#(define recorder-marker-kinds
+   '(AutoChangeMusic PartCombineMusic GraceMusic VoltaRepeatedMusic
+     PercentRepeatedMusic TremoloRepeatedMusic SegnoRepeatedMusic))
 
 #(define (recorder-inventory music)
    (let ((items '()))
      (let walk ((m music))
        (if (ly:music? m)
            (begin
-             (if (memq (ly:music-property m 'name) recorder-inventory-kinds)
+             (if (memq (ly:music-property m 'name) (append recorder-inventory-kinds recorder-marker-kinds))
                  (set! items (cons `((kind . ,(ly:music-property m 'name))
                                      (origin . ,(recorder-origin (ly:music-property m 'origin #f))))
                                    items)))
@@ -312,22 +344,77 @@
              (for-each walk (ly:music-property m 'elements '())))))
      (reverse items)))
 
+%% Unfold repeats in a copy of a score's music. The parser stores each
+%% container's length, so after unfolding, the stored lengths of the containers
+%% around a repeat are too short; they are removed so LilyPond recomputes them.
+%% (\unfoldRepeats itself runs while parsing, before any length is stored.)
+#(define (recorder-unfold types music)
+   (let ((unfolded (unfold-repeats types (ly:music-deep-copy music))))
+     (let walk ((m unfolded))
+       (if (ly:music? m)
+           (let ((e (ly:music-property m 'element #f))
+                 (es (ly:music-property m 'elements '())))
+             (if (or (ly:music? e) (pair? es))
+                 (ly:music-set-property! m 'length '()))
+             (walk e)
+             (for-each walk es))))
+     unfolded))
+
 #(define recorder-score-count 0)
 
 #(define (recorder-layout-of score)
-   (let ((own (filter (lambda (od) (ly:output-def-lookup od 'is-layout #f))
+   (let ((own (filter (lambda (od) (eq? (ly:output-def-lookup od 'output-def-kind #f) 'layout))
                       (ly:score-output-defs score))))
      (if (pair? own) (car own) (ly:parser-lookup '$defaultlayout))))
 
-#(define (recorder-run-score! score book-index)
+#(define (recorder-header-fields header)
+   (if (module? header)
+       (filter cdr
+               (module-map (lambda (sym var)
+                             (let ((v (and (variable-bound? var) (variable-ref var))))
+                               (cons sym (cond ((string? v) v)
+                                               ((markup? v) (markup->string v))
+                                               ((number? v) v)
+                                               (else #f)))))
+                           header))
+       '()))
+
+#(define (recorder-run-score! score book-index score-in-book)
    (set! recorder-score-count (1+ recorder-score-count))
-   (let ((music (ly:score-music score)))
+   ;; Percent and tremolo repeats are unfolded (lilypond-conversion 7.4); the
+   ;; inventory is taken first, so the converter can warn about them.
+   ;; Copying the music is slow, so it is done only when such a repeat exists.
+   (let* ((source (ly:score-music score))
+          (inventory (recorder-inventory source))
+          (unfold-all (and (defined? 'recorder-unfold-all) recorder-unfold-all))
+          (music (cond (unfold-all (recorder-unfold '() source))
+                       ((any (lambda (i) (memq (assq-ref i 'kind) '(PercentRepeatedMusic TremoloRepeatedMusic)))
+                             inventory)
+                        (recorder-unfold '(percent tremolo) source))
+                       (else source))))
      (recorder-write!
       `((rec . score-start) (score . ,recorder-score-count) (book . ,book-index)
-        (outputs . ,(map (lambda (od) (if (ly:output-def-lookup od 'is-layout #f) 'layout 'other))
+        (score-in-book . ,score-in-book)
+        (header . ,(recorder-header-fields (ly:score-header score)))
+        (outputs . ,(map (lambda (od) (or (ly:output-def-lookup od 'output-def-kind #f) 'other))
                          (ly:score-output-defs score)))))
-     (recorder-write! `((rec . tree) (score . ,recorder-score-count) (items . ,(recorder-inventory music))))
-     (ly:run-translator music (recorder-layout-of score))
+     (recorder-write! `((rec . tree) (score . ,recorder-score-count) (items . ,inventory)))
+     ;; A score with no length has nothing to translate; LilyPond would only warn.
+     ;; Otherwise the score is processed the normal way (the wrapper runs
+     ;; LilyPond with -dno-print-pages, so nothing is printed). Running only
+     ;; the translation step (ly:run-translator) is not a path LilyPond uses
+     ;; itself, and it fails on some input, for example dotted rests in 2.27.6.
+     ;; The score is rebuilt with only a layout, so no MIDI file is written and
+     ;; a score with only a \midi block is still recorded.
+     (if (ly:moment<? ZERO-MOMENT (ly:music-length music))
+         (let ((layout (recorder-layout-of score))
+               (paper (ly:parser-lookup '$defaultpaper))
+               (one (ly:make-score music)))
+           (ly:score-add-output-def! one layout)
+           (ly:book-process (ly:make-book paper (ly:score-header score) one)
+                            paper layout
+                            (string-append (dirname recorder-output-path) "/score-"
+                                           (number->string recorder-score-count)))))
      (recorder-flush!)
      (recorder-write! `((rec . score-end) (score . ,recorder-score-count)))))
 
@@ -335,10 +422,16 @@
 
 #(define (recorder-run-book! book)
    (set! recorder-book-count (1+ recorder-book-count))
-   (let ((index recorder-book-count))
+   (let ((index recorder-book-count)
+         (in-book 0))
+     (recorder-write! `((rec . book-start) (book . ,index)
+                        (header . ,(recorder-header-fields (ly:book-header book)))))
      (let walk ((b book))
        (for-each walk (reverse (ly:book-book-parts b)))
-       (for-each (lambda (s) (recorder-run-score! s index)) (reverse (ly:book-scores b))))))
+       (for-each (lambda (s)
+                   (set! in-book (1+ in-book))
+                   (recorder-run-score! s index in-book))
+                 (reverse (ly:book-scores b))))))
 
 #(define (recorder-book-handler book)
    (recorder-run-book! book)
