@@ -60,6 +60,19 @@ class DirectionItem(MeasureItem):
 
 
 @dataclass(slots=True)
+class Lyric:
+    """One syllable on a note. ``parts`` holds the syllable's pieces with their
+    syllabic values; more than one piece means an elision (``Je~ich``)."""
+
+    number: int
+    parts: list[tuple[str, str | None]]
+    extend: str | None = None  # "start" or None; stops are written as their own lyric
+    name: str | None = None
+    language: str | None = None
+    extend_only: bool = False
+
+
+@dataclass(slots=True)
 class Note:
     pitch: Pitch | None
     is_rest: bool
@@ -80,6 +93,7 @@ class Note:
     measure_rest: bool = False
     stem: str | None = None
     staff: int | None = None
+    lyrics: list[Lyric] = field(default_factory=list)
 
 
 @dataclass(slots=True)

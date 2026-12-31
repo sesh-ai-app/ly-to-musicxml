@@ -87,7 +87,9 @@ def test_volta_notes_are_written_once_with_a_warning(lilypond, fixtures, tmp_pat
 
 
 def test_strict_exits_3_and_still_writes_the_report(lilypond, fixtures, tmp_path):
-    status, report = run(fixtures / "report" / "lyrics.ly", tmp_path, "--strict", "--lilypond-bin", str(lilypond))
+    source = tmp_path / "figures.ly"
+    source.write_text('\\version "2.27.6"\n\\score { << \\new Staff { c1 } \\new FiguredBass \\figuremode { <6>1 } >> }\n', encoding="utf-8")
+    status, report = run(source, tmp_path, "--strict", "--lilypond-bin", str(lilypond))
     assert status == cli.EXIT_DROPPED
     assert report["status"] == "converted-with-drops"
     assert (tmp_path / "out.musicxml").exists()
@@ -99,11 +101,9 @@ def test_both_voices_are_counted_and_written(lilypond, fixtures, tmp_path):
     assert report["outputs"][0]["parts"][0]["voices"] == [{"staff": 1, "found": 2, "written": 2}]
 
 
-def test_lyrics_outside_the_staff_are_reported(lilypond, fixtures, tmp_path):
-    _, report = run(fixtures / "report" / "lyrics.ly", tmp_path, "--lilypond-bin", str(lilypond))
-    syllables = sum(d["counts"]["syllables"] for d in report["dropped"])
-    assert syllables == 3
-    assert {d["kind"] for d in report["dropped"]} == {"outside-staff"}
+def test_lyrics_are_written_not_dropped(lilypond, fixtures, tmp_path):
+    _, report = run(fixtures / "report" / "lyrics.ly", tmp_path, "--strict", "--lilypond-bin", str(lilypond))
+    assert report["dropped"] == []
 
 
 def test_partcombine_chords_are_written_in_full(lilypond, fixtures, tmp_path):

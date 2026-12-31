@@ -339,6 +339,8 @@ def _append_note(measure_elem: etree.Element, note: Note, divisions: int, is_cho
         etree.SubElement(note_elem, "staff").text = str(note.staff)
 
     _append_note_notations(note_elem, note)
+    for lyric in note.lyrics:
+        _append_lyric(note_elem, lyric)
 
 
 def _append_pitch(note_elem: etree.Element, pitch: Pitch | None) -> None:
@@ -399,6 +401,26 @@ def _append_note_notations(note_elem: etree.Element, note: Note) -> None:
     if note.fermata:
         fermata = etree.SubElement(notations, "fermata")
         fermata.text = "normal"
+
+def _append_lyric(note_elem: etree.Element, lyric) -> None:
+    element = etree.SubElement(note_elem, "lyric", number=str(lyric.number))
+    if lyric.name:
+        element.set("name", lyric.name)
+    if lyric.extend_only:
+        etree.SubElement(element, "extend", type="stop")
+        return
+    for index, (text, syllabic) in enumerate(lyric.parts):
+        if index > 0:
+            etree.SubElement(element, "elision").text = " "
+        if syllabic:
+            etree.SubElement(element, "syllabic").text = syllabic
+        text_elem = etree.SubElement(element, "text")
+        text_elem.text = text
+        if lyric.language:
+            text_elem.set("{http://www.w3.org/XML/1998/namespace}lang", lyric.language)
+    if lyric.extend:
+        etree.SubElement(element, "extend", type=lyric.extend)
+
 
 def _fraction_to_decimal_string(value: Fraction) -> str:
     if value.denominator == 1:

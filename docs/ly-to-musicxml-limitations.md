@@ -82,7 +82,11 @@ Known limits:
 - Part names and abbreviations come from `instrumentName` and `shortInstrumentName`, on the `PianoStaff` or else its first staff that has one.
 - After `\change Staff` or `\autoChange`, a note is written on the staff it sounds on, in its own voice. A change to a staff of another part is warned (`staff-change` or `autochange`) and the note stays on its own staff.
 - Every output is checked against the MusicXML schema in `musicxml/schema/` by the tests, not at run time.
-- Lyrics and figured bass are reported as Dropped_Music (`outside-staff`). Grace notes are reported as Dropped_Music (`unsupported-node`).
+- Lyrics are written on the note LilyPond sets each syllable under: the note that starts at the syllable's moment in the associated voice. `\lyricsto`, `\addlyrics` (which names a staff, so any voice on it with a note there is used), `\set associatedVoice` (effective one syllable later, as in LilyPond), a `NullVoice` aligner (the syllable goes on a written voice of the same staff), and a `Lyrics` context with its own durations (the nearest staff above it) are supported.
+- `syllabic` comes from `--` hyphens; `__` writes `extend type="start"`, and `extend type="stop"` on the last note of the voice before the next syllable, where that is a later note. `_` placeholders are not written. Elisions (`~`) are written as two texts joined by `elision`.
+- Lines are numbered per voice from 1, in the order their Lyrics contexts were created; `\stanza` is the lyric's `name`. `--lyrics-language` writes `xml:lang` on every `text` (MusicXML puts the language on the text, not on `lyric`). Text is written exactly as LilyPond resolved it.
+- A syllable with no note starting under it is reported as Dropped_Music (`lyric-unaligned`).
+- Figured bass is reported as Dropped_Music (`outside-staff`). Grace notes are reported as Dropped_Music (`unsupported-node`).
 - Volta repeats are written once, without repeat barlines or endings (warning). Percent and tremolo repeats are written unfolded (warning).
 - Nested tuplets get the product of their ratios as `time-modification`, but no tuplet notations.
 - Articulations other than accent, staccato, tenuto, portato, up-bow, down-bow and fermata are warned and not written.
