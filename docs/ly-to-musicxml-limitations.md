@@ -13,6 +13,7 @@ Scope note: this audit covers the converter surface reviewed in this prompt, not
 | src/ly_to_musicxml/lilypond.py | audited | 2026-05-02 |
 | src/ly_to_musicxml/lily_xml.py | audited | 2026-05-02 |
 | src/ly_to_musicxml/model.py | audited | 2026-04-30 |
+| src/ly_to_musicxml/report.py | audited | 2026-12-30 |
 | src/ly_to_musicxml/musicxml_writer.py | audited | 2026-05-02 |
 | python-ly/ly/xml/xml-export-init.ly | audited | 2026-04-30 |
 | tests/fixtures/minimal.ly | audited | 2026-04-30 |
@@ -74,9 +75,22 @@ Ottava is mapped using MusicXML semantic direction rules: true pitches are prese
 
 Known limits:
 
-- Simultaneous voice branches inside a single staff are warned and only the first time-advancing branch is kept.
+- Simultaneous voice branches inside a single staff are warned and only the first time-advancing branch is kept. The dropped branches are reported as Dropped_Music (`voice-dropped`, or `partcombine` for `\partCombine`).
+- `\repeat volta`, and any other node the parser does not know, is skipped with its contents, and reported as Dropped_Music (`unsupported-node`) when it holds notes, rests, syllables or figures.
+- Lyrics, figured bass and anything else outside a staff context are not converted; they are reported as Dropped_Music (`outside-staff`).
+- `\change Staff` and `\autoChange` are ignored (`staff-change` warning); `\autoChange` cannot be told apart from `\change Staff` in the exported tree.
 - Nested tuplets are warned and only the innermost tuplet ratio is emitted.
 - Clef recovery still depends on a mixture of runtime property state and source-origin fallback rather than a full decode of every LilyPond clef-related runtime detail.
+
+## src/ly_to_musicxml/report.py
+
+Builds the Conversion_Report (`--report`), described by `docs/conversion-report.schema.json`: input, declared `\version`, LilyPond and converter versions and commit, outputs with parts and voice counts, warnings, and Dropped_Music with counts and source locations. The schema is checked by the tests, not at run time, so the package keeps no runtime dependencies.
+
+Known limits:
+
+- `convertLy` is always `{"ran": false}` until `--convert-ly` exists.
+- Voice counts are per part with one staff, from the widest simultaneous section; multi-staff parts don't exist yet.
+- The safety net that compares source content with written and reported content cannot see losses smaller than the material an unfolded repeat adds.
 
 ## src/ly_to_musicxml/model.py
 

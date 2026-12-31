@@ -92,10 +92,36 @@ class Measure:
 
 
 @dataclass(slots=True)
+class Issue:
+    """A warning, or Dropped_Music when ``counts`` has any non-zero value."""
+
+    kind: str
+    message: str
+    part: str | None = None
+    measure: int | None = None
+    origin: dict[str, object] | None = None
+    node: str | None = None
+    counts: dict[str, int] | None = None
+    item_index: int | None = None
+
+    @property
+    def dropped(self) -> bool:
+        return bool(self.counts) and any(self.counts.values())
+
+
+@dataclass(slots=True)
+class VoiceCount:
+    staff: int
+    found: int
+    written: int
+
+
+@dataclass(slots=True)
 class Part:
     identifier: str
     name: str
     measures: list[Measure]
+    voices: list[VoiceCount] = field(default_factory=list)
 
 
 @dataclass(slots=True)
@@ -104,6 +130,7 @@ class Score:
     header: dict[str, str]
     parts: list[Part]
     warnings: list[str] = field(default_factory=list)
+    issues: list[Issue] = field(default_factory=list)
 
     @property
     def is_empty(self) -> bool:

@@ -8,6 +8,8 @@ import re
 import xml.etree.ElementTree as etree
 
 from .model import (
+    Issue,
+    VoiceCount,
     AttributesItem,
     BarlineItem,
     Book,
@@ -96,9 +98,32 @@ class PartState:
     pending_clef_glyph: str | None = None
     pending_clef_position: int | None = None
     pending_clef_transposition: int | None = None
+    issues: list[Issue] = field(default_factory=list)
+    voices_found: int = 1
+    partcombine: bool = False
 
-    def warn(self, message: str) -> None:
+    def warn(self, message: str, kind: str = "other", music: etree.Element | None = None) -> None:
+        self.issue(kind, message, music)
+
+    def issue(
+        self,
+        kind: str,
+        message: str,
+        music: etree.Element | None = None,
+        counts: dict[str, int] | None = None,
+    ) -> None:
         self.warnings.append(message)
+        self.issues.append(
+            Issue(
+                kind=kind,
+                message=message,
+                part=self.identifier,
+                origin=_origin(music) if music is not None else None,
+                node=_music_name(music) if music is not None else None,
+                counts=counts,
+                item_index=len(self.items),
+            )
+        )
 
     def add_item(self, item: MeasureItem) -> None:
         self.items.append(item)
@@ -111,7 +136,7 @@ class PartState:
             if self.active_slurs:
                 stop_numbers.append(self.active_slurs.pop())
             else:
-                self.warn("Encountered slur stop without an active slur.")
+                self.warn("Encountered slur stop without an active slur.", "slur-unmatched")
 
         start_numbers: list[int] = []
         for _ in range(start_count):
@@ -133,11 +158,18 @@ class PartState:
             self.active_ties.discard(pitch_key)
 
     def build_part(self) -> Part:
-        measures = _build_measures(self.items, self.pending_partial, self.warnings)
+        overfilled: list[tuple[int, str]] = []
+        measures, measure_of_item = _build_measures(self.items, self.pending_partial, self.warnings, overfilled)
+        for measure_number, message in overfilled:
+            self.issues.append(Issue(kind="measure-overfilled", message=message, part=self.identifier, measure=measure_number))
+        for issue in self.issues:
+            if issue.measure is None and issue.item_index is not None:
+                issue.measure = _measure_at(measure_of_item, issue.item_index, measures)
         return Part(
             identifier=self.identifier,
             name=self.name or self.identifier,
             measures=measures,
+            voices=[VoiceCount(staff=1, found=self.voices_found, written=1)],
         )
 
     def take_pending_clef(self) -> tuple[str, int, int | None] | None:
@@ -245,17 +277,37 @@ class LilyXmlParser:
             staff_nodes = [music_elem]
 
         parts: list[Part] = []
+        issues: list[Issue] = []
         score_warnings_start = len(self.warnings)
+        for message, music, counts in _outside_staff_content(music_elem, staff_nodes):
+            self.warnings.append(message)
+            issues.append(Issue(kind="outside-staff", message=message, origin=_origin(music), node=_music_name(music), counts=counts))
         for part_index, staff_node in enumerate(staff_nodes, start=1):
             state = PartState(
                 identifier=f"P{part_index}",
                 source_lookup=self.source_lookup,
                 warnings=self.warnings,
             )
+            state.partcombine = any(_music_name(m) == "PartCombineMusic" for m in staff_node.iter("music"))
             self._emit_music(staff_node, state, TraversalContext())
             part = state.build_part()
+            issues.extend(state.issues)
             if part.measures:
                 parts.append(part)
+            elif any(content_counts(staff_node).values()):
+                message = f"Staff {state.identifier} produced no measures; its content was not converted."
+                self.warnings.append(message)
+                issues.append(Issue(kind="unsupported-node", message=message, part=state.identifier, origin=_origin(staff_node), node=_music_name(staff_node), counts=content_counts(staff_node)))
+
+        missing = _unaccounted(music_elem, parts, issues)
+        if missing:
+            message = (
+                "Some content was neither written nor reported: "
+                + ", ".join(f"{count} {kind}" for kind, count in missing.items() if count)
+                + "."
+            )
+            self.warnings.append(message)
+            issues.append(Issue(kind="other", message=message, counts=missing))
 
         score_warnings = self.warnings[score_warnings_start:]
         return Score(
@@ -263,6 +315,7 @@ class LilyXmlParser:
             header=header,
             parts=parts,
             warnings=score_warnings,
+            issues=issues,
         )
 
     def _collect_staff_nodes(self, music: etree.Element) -> list[etree.Element]:
@@ -307,7 +360,7 @@ class LilyXmlParser:
                 self._emit_music(inner, state, ctx)
                 return
 
-            state.warn(f"Unsupported context type '{context_type}' in {state.identifier}.")
+            state.warn(f"Unsupported context type '{context_type}' in {state.identifier}.", "unsupported-context", music)
             self._emit_music(inner, state, ctx)
             return
 
@@ -318,10 +371,13 @@ class LilyXmlParser:
 
         if name == "SimultaneousMusic":
             advancing_seen = False
+            branches = sum(1 for child in _elements_music(music) if _subtree_advances_time(child))
+            state.voices_found = max(state.voices_found, branches)
             for child in _elements_music(music):
                 child_advances = _subtree_advances_time(child)
                 if child_advances and advancing_seen:
-                    state.warn(f"Skipping unsupported simultaneous voice branch in {state.identifier}.")
+                    kind = "partcombine" if state.partcombine else "voice-dropped"
+                    state.issue(kind, f"Skipping unsupported simultaneous voice branch in {state.identifier}.", child, content_counts(child))
                     continue
                 if child_advances:
                     advancing_seen = True
@@ -336,7 +392,7 @@ class LilyXmlParser:
             numerator = _number_property(music, "numerator")
             denominator = _number_property(music, "denominator")
             if ctx.tuplet_actual is not None:
-                state.warn("Nested tuplets are not fully supported; using the innermost tuplet ratio.")
+                state.warn("Nested tuplets are not fully supported; using the innermost tuplet ratio.", "nested-tuplet", music)
             self._emit_music(
                 _element_music(music),
                 state,
@@ -365,7 +421,7 @@ class LilyXmlParser:
         if name == "ReferenceTimeSignatureMusic":
             time_pair = _pair_property(music, "time-signature")
             if time_pair is None:
-                state.warn("Encountered a time signature change without a time-signature value.")
+                state.warn("Encountered a time signature change without a time-signature value.", "time-signature-missing", music)
                 return
             beats, beat_type = time_pair
             state.add_item(AttributesItem(beats=beats, beat_type=beat_type))
@@ -403,7 +459,7 @@ class LilyXmlParser:
             if style is not None:
                 state.add_item(BarlineItem(style=style))
             else:
-                state.warn(f"Unsupported barline style '{bar_type}'.")
+                state.warn(f"Unsupported barline style '{bar_type}'.", "unsupported-barline", music)
             return
 
         if name == "BarCheckEvent":
@@ -447,7 +503,9 @@ class LilyXmlParser:
             state.add_item(self._parse_rest(music, ctx))
             return
 
-        state.warn(f"Unsupported music node '{name}' in {state.identifier}.")
+        counts = content_counts(music)
+        kind = {"PartCombineMusic": "partcombine", "ContextChange": "staff-change"}.get(name, "unsupported-node")
+        state.issue(kind, f"Unsupported music node '{name}' in {state.identifier}.", music, counts if any(counts.values()) else None)
 
     def _handle_property_set(self, music: etree.Element, state: PartState) -> None:
         symbol = _symbol_property(music, "symbol")
@@ -527,7 +585,8 @@ class LilyXmlParser:
                 chord_level_events.append(child)
 
         if not notes:
-            state.warn("Encountered an EventChord without note or rest content.")
+            counts = content_counts(music)
+            state.issue("event-chord-empty", "Encountered an EventChord without note or rest content.", music, counts if any(counts.values()) else None)
             return directions
 
         extra_note, chord_directions = self._apply_attachment_events(chord_level_events, state, None, ctx)
@@ -644,7 +703,7 @@ class LilyXmlParser:
                 if direction is not None:
                     directions.append(direction)
             else:
-                state.warn(f"Unsupported attachment event '{name}' in {state.identifier}.")
+                state.warn(f"Unsupported attachment event '{name}' in {state.identifier}.", "unsupported-attachment", event)
 
         if note is not None and (start_slurs or stop_slurs):
             slur_starts, slur_stops = state.assign_slur_numbers(start_slurs, stop_slurs)
@@ -657,7 +716,7 @@ class LilyXmlParser:
         if state.last_note_group and state.last_note_group.notes:
             state.last_note_group.notes[0].breath_mark = True
         else:
-            state.warn("Encountered a breath mark that could not be attached to a note.")
+            state.warn("Encountered a breath mark that could not be attached to a note.", "breath-unattached")
 
 
 def parse_lily_xml(lily_xml_text: str, input_path: str | Path) -> ParsedDocument:
@@ -668,7 +727,8 @@ def _build_measures(
     items: list[MeasureItem],
     pending_partial: Fraction | None,
     warnings: list[str],
-) -> list[Measure]:
+    overfilled: list[tuple[int, str]] | None = None,
+) -> tuple[list[Measure], list[int]]:
     divisions = _compute_divisions(items)
     measures: list[Measure] = [Measure(number=1, implicit=pending_partial is not None)]
     current_measure = measures[0]
@@ -678,6 +738,7 @@ def _build_measures(
     elapsed = Fraction(0)
     measure_number = 1
 
+    measure_of_item: list[int] = []
     for item in items:
         if elapsed == current_capacity and elapsed > 0:
             measure_number += 1
@@ -694,8 +755,10 @@ def _build_measures(
                         pending_partial if measure_number == 1 and pending_partial is not None else Fraction(*current_time)
                     )
             current_measure.items.append(item)
+            measure_of_item.append(measure_number)
             continue
 
+        measure_of_item.append(measure_number)
         if isinstance(item, BarlineItem):
             current_measure.right_barline = item.style
             continue
@@ -704,11 +767,122 @@ def _build_measures(
         if isinstance(item, NoteGroupItem):
             elapsed += item.duration
             if elapsed > current_capacity:
-                warnings.append(
-                    f"Measure {measure_number} overfilled by {elapsed - current_capacity}; preserving note order in output."
-                )
+                message = f"Measure {measure_number} overfilled by {elapsed - current_capacity}; preserving note order in output."
+                warnings.append(message)
+                if overfilled is not None:
+                    overfilled.append((measure_number, message))
 
-    return [measure for measure in measures if measure.items or measure.right_barline]
+    kept = [measure for measure in measures if measure.items or measure.right_barline]
+    return kept, measure_of_item
+
+
+def _measure_at(measure_of_item: list[int], index: int, measures: list[Measure]) -> int | None:
+    """The measure of the item at ``index``, or of the last item before it."""
+
+    if index < len(measure_of_item):
+        return measure_of_item[index]
+    if measure_of_item:
+        return measure_of_item[-1]
+    return measures[0].number if measures else None
+
+
+CONTENT_KINDS = {
+    "NoteEvent": "notes",
+    "RestEvent": "rests",
+    "MultiMeasureRestEvent": "rests",
+    "LyricEvent": "syllables",
+    "BassFigureEvent": "figures",
+}
+
+
+def content_counts(music: etree.Element) -> dict[str, int]:
+    """Notes, rests, lyric syllables and bass figures in a subtree, including itself."""
+
+    counts = {"notes": 0, "rests": 0, "syllables": 0, "figures": 0}
+    for element in music.iter("music"):
+        key = CONTENT_KINDS.get(element.attrib.get("name", ""))
+        if key:
+            counts[key] += 1
+    return counts
+
+
+def _origin(music: etree.Element | None) -> dict[str, object] | None:
+    """The source location of ``music``, or of its first descendant that has one."""
+
+    if music is None:
+        return None
+    origin = music.find("origin")
+    if origin is None:
+        origin = next(music.iter("origin"), None)
+    if origin is None:
+        return None
+    line = origin.attrib.get("line")
+    column = origin.attrib.get("char")
+    return {
+        "file": origin.attrib.get("filename"),
+        "line": int(line) if line is not None else None,
+        "column": int(column) if column is not None else None,
+    }
+
+
+def _unaccounted(score_music: etree.Element, parts: list[Part], issues: list[Issue]) -> dict[str, int]:
+    """Content in the score's music that is in neither the written parts nor a
+    Dropped_Music item. Unfolded repeats can make the written count larger, so this
+    finds only losses larger than any repeated material."""
+
+    source = content_counts(score_music)
+    written = {"notes": 0, "rests": 0, "syllables": 0, "figures": 0}
+    for part in parts:
+        for measure in part.measures:
+            for item in measure.items:
+                if isinstance(item, NoteGroupItem):
+                    for note in item.notes:
+                        written["rests" if note.is_rest else "notes"] += 1
+    dropped = {"notes": 0, "rests": 0, "syllables": 0, "figures": 0}
+    for issue in issues:
+        if issue.dropped:
+            for key in dropped:
+                dropped[key] += int(issue.counts.get(key, 0))
+    missing = {key: max(0, source[key] - written[key] - dropped[key]) for key in source}
+    return missing if any(missing.values()) else {}
+
+
+def _music_children(music: etree.Element) -> list[etree.Element]:
+    children = []
+    element = _element_music(music)
+    if element is not None:
+        children.append(element)
+    children.extend(_elements_music(music))
+    return children
+
+
+def _outside_staff_content(
+    root: etree.Element, staff_nodes: list[etree.Element]
+) -> list[tuple[str, etree.Element, dict[str, int]]]:
+    """Subtrees outside every converted staff that hold notes, rests, syllables or
+    figures (for example Lyrics and FiguredBass contexts). The Converter does not
+    convert them, so each is reported as Dropped_Music."""
+
+    staff_ids = {id(node) for node in staff_nodes}
+    found: list[tuple[str, etree.Element, dict[str, int]]] = []
+
+    def contains_staff(music: etree.Element) -> bool:
+        if id(music) in staff_ids:
+            return True
+        children = _music_children(music)
+        flags = [contains_staff(child) for child in children]
+        if any(flags):
+            for child, flag in zip(children, flags):
+                if not flag:
+                    counts = content_counts(child)
+                    if any(counts.values()):
+                        context = _symbol_property(child, "context-type") or _music_name(child)
+                        found.append((f"Content outside any staff was not converted ({context}).", child, counts))
+            return True
+        return False
+
+    contains_staff(root)
+    return found
 
 
 def _compute_divisions(items: list[MeasureItem]) -> int:

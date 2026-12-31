@@ -6,7 +6,17 @@ import shutil
 
 from .lily_xml import parse_lily_xml
 from .lilypond import extract_lily_xml
+from .model import Issue
 from .musicxml_writer import write_score
+from .report import OutputRecord, ReportData, ScoreIssues
+
+
+class ConversionError(RuntimeError):
+    """The conversion failed after LilyPond ran. ``report`` holds what is known."""
+
+    def __init__(self, message: str, report: ReportData) -> None:
+        super().__init__(message)
+        self.report = report
 
 
 @dataclass(slots=True)
@@ -14,6 +24,7 @@ class ConversionResult:
     written_files: list[Path]
     warnings: list[str] = field(default_factory=list)
     lilypond_version: str | None = None
+    report: ReportData | None = None
 
 
 def convert_file(
@@ -33,6 +44,15 @@ def convert_file(
         xml_export=xml_export,
         expect_lilypond_version=expect_lilypond_version,
     )
+    report = ReportData(
+        input_path=input_file,
+        lilypond_binary=extraction.lilypond_path,
+        lilypond_version=extraction.lilypond_version,
+    )
+    for line in extraction.warnings:
+        kind = "scheme" if line.startswith("Score contains embedded Scheme") else "lilypond-warning"
+        report.general_issues.append(Issue(kind=kind, message=line))
+
     parsed = parse_lily_xml(extraction.lily_xml_text, input_file)
 
     warnings = list(extraction.warnings)
@@ -41,15 +61,19 @@ def convert_file(
     scores_to_write = []
     for book in parsed.books:
         for score_index, score in enumerate(book.scores, start=1):
+            issues = list(score.issues)
             if score.is_empty:
-                warnings.append(
-                    f"Skipping empty score from book {book.index}, score {score_index}."
-                )
-                continue
-            scores_to_write.append((book.index, score_index, score))
+                message = f"Skipping empty score from book {book.index}, score {score_index}."
+                warnings.append(message)
+                issues.append(Issue(kind="empty-score", message=message))
+            report.score_issues.append(ScoreIssues(book=book.index, score=score_index, issues=issues))
+            if not score.is_empty:
+                scores_to_write.append((book.index, score_index, score))
 
     if not scores_to_write:
-        raise RuntimeError("No non-empty scores were produced from the LilyPond input.")
+        report.status = "converter-error"
+        report.error = "No non-empty scores were produced from the LilyPond input."
+        raise ConversionError(report.error, report)
 
     _cleanup_previous_outputs(primary_output)
 
@@ -59,13 +83,22 @@ def convert_file(
             target_path = primary_output
         else:
             target_path = _additional_output_path(primary_output, book_index, score_index)
-            warnings.append(
-                f"Input contains multiple scores; wrote an additional MusicXML file to {target_path.relative_to(primary_output.parent)}."
+            message = (
+                f"Input contains multiple scores; wrote an additional MusicXML file to "
+                f"{target_path.relative_to(primary_output.parent)}."
             )
+            warnings.append(message)
+            report.general_issues.append(Issue(kind="multiple-scores", message=message))
         write_score(score, target_path)
         written_files.append(target_path)
+        report.outputs.append(OutputRecord(path=target_path, book=book_index, score=score_index, parsed=score))
 
-    return ConversionResult(written_files=written_files, warnings=warnings, lilypond_version=extraction.lilypond_version)
+    return ConversionResult(
+        written_files=written_files,
+        warnings=warnings,
+        lilypond_version=extraction.lilypond_version,
+        report=report,
+    )
 
 
 def _additional_output_path(primary_output: Path, book_index: int, score_index: int) -> Path:

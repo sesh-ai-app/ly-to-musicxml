@@ -1,0 +1,440 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/sesh-ai-app/ly-to-musicxml/docs/conversion-report.schema.json",
+  "title": "ly-to-musicxml Conversion_Report",
+  "description": "Written by `ly-to-musicxml --report`. `warnings` are items that changed nothing in the music; `dropped` are items whose notes, rests, syllables or figures were not written.",
+  "type": "object",
+  "properties": {
+    "schemaVersion": {
+      "const": 1
+    },
+    "status": {
+      "enum": [
+        "converted",
+        "converted-with-drops",
+        "lilypond-failed",
+        "converter-error"
+      ]
+    },
+    "error": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "input": {
+      "type": "string"
+    },
+    "declaredVersion": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "converter": {
+      "type": "object",
+      "properties": {
+        "version": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "commit": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^[0-9a-f]{40}$"
+        }
+      },
+      "required": [
+        "version",
+        "commit"
+      ],
+      "additionalProperties": false
+    },
+    "lilypond": {
+      "type": "object",
+      "properties": {
+        "version": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "binary": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "version",
+        "binary"
+      ],
+      "additionalProperties": false
+    },
+    "convertLy": {
+      "type": "object",
+      "properties": {
+        "ran": {
+          "type": "boolean"
+        },
+        "files": {
+          "type": "array"
+        }
+      },
+      "required": [
+        "ran",
+        "files"
+      ],
+      "additionalProperties": false
+    },
+    "outputs": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "path": {
+            "type": "string"
+          },
+          "book": {
+            "type": "integer"
+          },
+          "score": {
+            "type": "integer"
+          },
+          "unfolded": {
+            "type": "boolean"
+          },
+          "parts": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "id": {
+                  "type": "string"
+                },
+                "name": {
+                  "type": "string"
+                },
+                "staves": {
+                  "type": "integer",
+                  "minimum": 1
+                },
+                "measures": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "voices": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "staff": {
+                        "type": "integer"
+                      },
+                      "found": {
+                        "type": "integer"
+                      },
+                      "written": {
+                        "type": "integer"
+                      }
+                    },
+                    "required": [
+                      "staff",
+                      "found",
+                      "written"
+                    ],
+                    "additionalProperties": false
+                  }
+                }
+              },
+              "required": [
+                "id",
+                "name",
+                "staves",
+                "measures",
+                "voices"
+              ],
+              "additionalProperties": false
+            }
+          }
+        },
+        "required": [
+          "path",
+          "book",
+          "score",
+          "unfolded",
+          "parts"
+        ],
+        "additionalProperties": false
+      }
+    },
+    "warnings": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "kind": {
+            "enum": [
+              "autochange",
+              "breath-unattached",
+              "empty-score",
+              "event-chord-empty",
+              "figure-unattached",
+              "lilypond-warning",
+              "lyric-unaligned",
+              "measure-overfilled",
+              "multiple-scores",
+              "nested-tuplet",
+              "other",
+              "outside-staff",
+              "partcombine",
+              "scheme",
+              "slur-unmatched",
+              "staff-change",
+              "time-signature-missing",
+              "unsupported-attachment",
+              "unsupported-barline",
+              "unsupported-context",
+              "unsupported-node",
+              "voice-dropped"
+            ]
+          },
+          "message": {
+            "type": "string"
+          },
+          "book": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "score": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "part": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "measure": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "origin": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "properties": {
+              "file": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "line": {
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "column": {
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "file",
+              "line",
+              "column"
+            ],
+            "additionalProperties": false
+          },
+          "node": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "kind",
+          "message",
+          "book",
+          "score",
+          "part",
+          "measure",
+          "origin",
+          "node"
+        ],
+        "additionalProperties": false
+      }
+    },
+    "dropped": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "kind": {
+            "enum": [
+              "autochange",
+              "breath-unattached",
+              "empty-score",
+              "event-chord-empty",
+              "figure-unattached",
+              "lilypond-warning",
+              "lyric-unaligned",
+              "measure-overfilled",
+              "multiple-scores",
+              "nested-tuplet",
+              "other",
+              "outside-staff",
+              "partcombine",
+              "scheme",
+              "slur-unmatched",
+              "staff-change",
+              "time-signature-missing",
+              "unsupported-attachment",
+              "unsupported-barline",
+              "unsupported-context",
+              "unsupported-node",
+              "voice-dropped"
+            ]
+          },
+          "message": {
+            "type": "string"
+          },
+          "book": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "score": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "part": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "measure": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "origin": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "properties": {
+              "file": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "line": {
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              },
+              "column": {
+                "type": [
+                  "integer",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "file",
+              "line",
+              "column"
+            ],
+            "additionalProperties": false
+          },
+          "node": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "counts": {
+            "type": "object",
+            "properties": {
+              "notes": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "rests": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "syllables": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "figures": {
+                "type": "integer",
+                "minimum": 0
+              }
+            },
+            "required": [
+              "notes",
+              "rests",
+              "syllables",
+              "figures"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "required": [
+          "kind",
+          "message",
+          "book",
+          "score",
+          "part",
+          "measure",
+          "origin",
+          "node",
+          "counts"
+        ],
+        "additionalProperties": false
+      }
+    }
+  },
+  "required": [
+    "schemaVersion",
+    "status",
+    "error",
+    "input",
+    "declaredVersion",
+    "converter",
+    "lilypond",
+    "convertLy",
+    "outputs",
+    "warnings",
+    "dropped"
+  ],
+  "additionalProperties": false
+}
