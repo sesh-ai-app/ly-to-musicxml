@@ -50,6 +50,8 @@ class DirectionItem(MeasureItem):
     metronome: MetronomeMark | None = None
     octave_shift: OctaveShift | None = None
     placement: str | None = None
+    voice: int | None = None
+    offset: Fraction | None = None
 
 
 @dataclass(slots=True)
@@ -71,6 +73,7 @@ class Note:
     tuplet_actual: int | None = None
     tuplet_normal: int | None = None
     measure_rest: bool = False
+    stem: str | None = None
 
 
 @dataclass(slots=True)
@@ -85,6 +88,13 @@ class ForwardItem(MeasureItem):
 
     duration: Fraction
     voice: int = 1
+
+
+@dataclass(slots=True)
+class BackupItem(MeasureItem):
+    """Move back in time before the next voice of a measure (MusicXML ``backup``)."""
+
+    duration: Fraction
 
 
 @dataclass(slots=True)

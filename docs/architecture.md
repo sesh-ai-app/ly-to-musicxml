@@ -6,8 +6,8 @@ The converter is compiler-assisted rather than text-only.
 
 1. Resolve the LilyPond executable and read its version.
 2. Generate a temporary wrapper file that includes the event recorder (`src/ly_to_musicxml/lily/record-events.ily`), installs the recorder's book handler, and includes the score.
-3. Run LilyPond. For each score it resolves the music and runs only the translation step; the recorder writes one JSON line per event, with its moment, bar, position in the bar, context and source location.
-4. Build the score model from the records (`timeline.py`): parts, the measure grid, notes, directions, and an account of every note, rest, syllable and figure.
+3. Run LilyPond with `-dno-print-pages`. For each score it resolves the music and processes it; the recorder writes one JSON line per event, with its moment, bar, position in the bar, context and source location.
+4. Build the score model from the records (`timeline.py`): parts, the measure grid, every voice with `backup` and `forward`, directions, and an account of every note, rest, syllable and figure.
 5. Serialize the model to MusicXML 4.0, and optionally write the Conversion_Report.
 
 ## Main modules

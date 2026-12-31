@@ -87,17 +87,16 @@ def test_volta_notes_are_written_once_with_a_warning(lilypond, fixtures, tmp_pat
 
 
 def test_strict_exits_3_and_still_writes_the_report(lilypond, fixtures, tmp_path):
-    status, report = run(fixtures / "report" / "two-voices.ly", tmp_path, "--strict", "--lilypond-bin", str(lilypond))
+    status, report = run(fixtures / "report" / "lyrics.ly", tmp_path, "--strict", "--lilypond-bin", str(lilypond))
     assert status == cli.EXIT_DROPPED
     assert report["status"] == "converted-with-drops"
     assert (tmp_path / "out.musicxml").exists()
 
 
-def test_dropped_voice_is_reported(lilypond, fixtures, tmp_path):
-    _, report = run(fixtures / "report" / "two-voices.ly", tmp_path, "--lilypond-bin", str(lilypond))
-    assert [d["kind"] for d in report["dropped"]] == ["voice-dropped"]
-    assert dropped_notes(report) == 2
-    assert report["outputs"][0]["parts"][0]["voices"] == [{"staff": 1, "found": 2, "written": 1}]
+def test_both_voices_are_counted_and_written(lilypond, fixtures, tmp_path):
+    _, report = run(fixtures / "report" / "two-voices.ly", tmp_path, "--strict", "--lilypond-bin", str(lilypond))
+    assert report["dropped"] == []
+    assert report["outputs"][0]["parts"][0]["voices"] == [{"staff": 1, "found": 2, "written": 2}]
 
 
 def test_lyrics_outside_the_staff_are_reported(lilypond, fixtures, tmp_path):
@@ -114,11 +113,10 @@ def test_partcombine_chords_are_written_in_full(lilypond, fixtures, tmp_path):
     assert report["dropped"] == []
 
 
-def test_partcombine_split_voices_are_reported_as_partcombine(lilypond, fixtures, tmp_path):
+def test_partcombine_split_voices_are_written(lilypond, fixtures, tmp_path):
     _, report = run(fixtures / "report" / "partcombine-split.ly", tmp_path, "--lilypond-bin", str(lilypond))
-    kinds = {d["kind"] for d in report["dropped"]}
-    assert kinds == {"partcombine"}
-    assert dropped_notes(report) > 0
+    assert report["dropped"] == []
+    assert report["outputs"][0]["parts"][0]["voices"][0]["written"] == 2
 
 
 @pytest.mark.parametrize("name", ["volta", "two-voices", "lyrics", "partcombine", "partcombine-split"])

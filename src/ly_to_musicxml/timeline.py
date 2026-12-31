@@ -6,10 +6,13 @@ records into parts, a measure grid and one written voice per staff, and accounts
 for every note, rest, lyric syllable and bass figure: each one is written,
 reported as Dropped_Music, or knowingly not printed (``NullVoice`` notes).
 
-Scope of this version (lilypond-conversion task F5): one written voice per staff.
-Voice contexts on a staff that never sound at the same time are written as that
-one voice; a voice that overlaps it is reported as ``voice-dropped`` (or
-``partcombine``). Lyrics, figured bass and grace notes are reported as dropped.
+Every voice on a staff is written (lilypond-conversion task F6). Voice contexts
+that never sound at the same time share one MusicXML voice, numbered in the order
+the contexts were created, so the main line keeps voice 1 through a
+``<< { } \\ { } >>`` passage. Each measure writes its voices one after another,
+with ``backup`` between them, and each voice is padded with ``forward`` so its
+durations add up to the measure. Lyrics, figured bass and grace notes are still
+reported as dropped.
 """
 
 from __future__ import annotations
@@ -24,6 +27,7 @@ from typing import Any, Iterable
 from .events import BookRecords, Context, Record, ScoreRecords, fraction
 from .model import (
     AttributesItem,
+    BackupItem,
     Book,
     DirectionItem,
     ForwardItem,
@@ -275,6 +279,7 @@ class Placed:
     order: int
     seq: int
     item: MeasureItem
+    voice: int | None = None
 
 
 @dataclass(slots=True)
@@ -287,6 +292,19 @@ class StaffBuild:
     barlines: dict[Fraction, str] = field(default_factory=dict)
     voices_found: int = 0
     voices_written: int = 0
+    active_slurs: dict[int, set[int]] = field(default_factory=lambda: defaultdict(set))
+
+    def new_slur(self, voice: int) -> int:
+        """A slur number no other open slur on the staff uses. Voice ``v`` of
+        ``n`` takes v, v + n, v + 2n, ..., so slurs in different voices never
+        share a number, and the numbers stay small (MusicXML allows 1 to 16)."""
+
+        step = max(1, self.voices_found)
+        number = voice
+        while number in self.active_slurs[voice]:
+            number += step
+        self.active_slurs[voice].add(number)
+        return number
 
 
 class ScoreBuilder:
@@ -337,9 +355,9 @@ class ScoreBuilder:
             self.warned.add(key)
             self.issue(kind, message, records, part)
 
-    def place(self, staff: StaffBuild, moment: Fraction, order: int, item: MeasureItem) -> None:
+    def place(self, staff: StaffBuild, moment: Fraction, order: int, item: MeasureItem, voice: int | None = None) -> None:
         self.seq += 1
-        staff.placed.append(Placed(moment, order, self.seq, item))
+        staff.placed.append(Placed(moment, order, self.seq, item, voice))
 
     # -- structure --
 
@@ -412,11 +430,10 @@ class ScoreBuilder:
     # -- one staff --
 
     def build_staff(self, staff: StaffBuild, voices: list[int]) -> None:
-        part = staff.part_id
-        staff_ctx = staff.number
         sounding = {v: [e for e in self.by_ctx[v] if e.kind in SOUNDING] for v in voices}
 
-        # Voice layers: voices that never sound together share a layer (greedy, in creation order).
+        # Voice contexts that never sound together share a MusicXML voice. Each
+        # context goes to the first voice it doesn't overlap, in creation order.
         layers: list[list[tuple[Fraction, Fraction]]] = []
         layer_of: dict[int, int] = {}
         for v in voices:
@@ -430,30 +447,15 @@ class ScoreBuilder:
                 layers.append(list(spans))
                 layer_of[v] = len(layers) - 1
         staff.voices_found = len(layers)
-        staff.voices_written = 1 if layers else 0
-        kept = [v for v in voices if layer_of[v] == 0]
-        combined = any(e.kind == "part-combine-event" for c in self.contexts_in(staff_ctx) for e in self.by_ctx[c])
-        for v in voices:
-            if layer_of[v] != 0:
-                kind = "partcombine" if combined else "voice-dropped"
-                content = [e for e in self.by_ctx[v] if e.kind in CONTENT_KINDS]
-                self.issue(
-                    kind,
-                    f"{self.r.contexts[v].label} on {part} sounds at the same time as another voice; "
-                    f"only one voice per staff is written, so its {_counts(content)['notes']} notes were dropped.",
-                    content,
-                    part=part,
-                    dropped=True,
-                )
+        staff.voices_written = len(layers)
 
         self.staff_attributes(staff)
-        dropped_voices = set(voices) - set(kept)
-        for c in self.contexts_in(staff_ctx):
-            if c in dropped_voices:
-                continue
+        for c in self.contexts_in(staff.number):
+            voice = layer_of[c] + 1 if c in layer_of else None
             for e in self.by_ctx[c]:
-                self.staff_event(staff, e)
-        self.write_voice(staff, kept)
+                self.staff_event(staff, e, voice)
+        for i in range(len(layers)):
+            self.write_voice(staff, [v for v in voices if layer_of[v] == i], i + 1)
 
     def contexts_in(self, staff_ctx: int) -> list[int]:
         return [n for n in self.by_ctx if n == staff_ctx or self.staff_of(n) == staff_ctx]
@@ -489,8 +491,9 @@ class ScoreBuilder:
             if name and staff.name is None:
                 staff.name = name
 
-    def staff_event(self, staff: StaffBuild, e: Record) -> None:
-        """Key, barline and direction events in the staff's contexts."""
+    def staff_event(self, staff: StaffBuild, e: Record, voice: int | None = None) -> None:
+        """Key, barline and direction events in the staff's contexts. Directions
+        keep the voice that produced them."""
 
         moment = e.moment.main
         kind = e.kind
@@ -508,25 +511,25 @@ class ScoreBuilder:
             else:
                 staff.barlines[moment] = style
         elif kind == "tempo-change-event":
-            self.place(staff, moment, 1, self.tempo(p))
+            self.place(staff, moment, 1, self.tempo(p), voice)
         elif kind == "absolute-dynamic-event":
             text = _text(p.get("text"))
             if text:
-                self.place(staff, moment, 1, DirectionItem(dynamics=[text]) if text in STANDARD_DYNAMICS else DirectionItem(words=text))
+                self.place(staff, moment, 1, DirectionItem(dynamics=[text]) if text in STANDARD_DYNAMICS else DirectionItem(words=text), voice)
         elif kind in ("crescendo-event", "decrescendo-event"):
             start = fraction(p.get("span-direction")) == -1
             wedge = ("crescendo" if kind == "crescendo-event" else "diminuendo") if start else "stop"
-            self.place(staff, moment, 1, DirectionItem(wedge=wedge))
+            self.place(staff, moment, 1, DirectionItem(wedge=wedge), voice)
         elif kind == "text-script-event":
             text = _text(p.get("text"))
             if text:
                 direction = p.get("direction")
                 placement = None if not isinstance(direction, int) or direction == 0 else ("below" if direction < 0 else "above")
-                self.place(staff, moment, 1, DirectionItem(words=text, placement=placement))
+                self.place(staff, moment, 1, DirectionItem(words=text, placement=placement), voice)
         elif kind == "ottava-event":
             n = int(fraction(p.get("ottava-number")))
             shift = OctaveShift("stop", 8) if n == 0 else OctaveShift("down" if n > 0 else "up", 8 * abs(n))
-            self.place(staff, moment, 1, DirectionItem(octave_shift=shift))
+            self.place(staff, moment, 1, DirectionItem(octave_shift=shift), voice)
         elif kind in ("volta-repeat-start-event",):
             self.warn_once(("volta",), "unsupported-node", "Volta repeats are written once, without repeat barlines or endings.", [e], staff.part_id)
         elif kind not in QUIET_EVENTS and kind not in CONTENT_KINDS:
@@ -553,7 +556,7 @@ class ScoreBuilder:
 
     # -- the written voice --
 
-    def write_voice(self, staff: StaffBuild, voices: list[int]) -> None:
+    def write_voice(self, staff: StaffBuild, voices: list[int], number: int = 1) -> None:
         part = staff.part_id
         events = sorted((e for v in voices for e in self.by_ctx[v]), key=lambda e: (e.moment.key(), e.index))
         graces = [e for e in events if e.moment.is_grace and e.kind in CONTENT_KINDS]
@@ -571,7 +574,6 @@ class ScoreBuilder:
         moments = sorted(groups)
         active_ties: set[tuple] = set()
         slur_stack: list[int] = []
-        next_slur = 1
         last_group: NoteGroupItem | None = None
         cursor = None
         for moment in moments:
@@ -599,9 +601,7 @@ class ScoreBuilder:
             for extra in rests[1:] if not notes else []:
                 self.issue("other", f"Two rests start together in one voice of {part}; one was dropped.", [extra], part=part, dropped=True)
             length = max(e.duration for e in members)
-            if cursor is not None and moment > cursor:
-                self.place_forward(staff, cursor, moment)
-            elif cursor is not None and moment < cursor:
+            if cursor is not None and moment < cursor:
                 self.warn_once(("overlap", moment, part), "measure-overfilled", f"Notes overlap in one voice of {part} at measure {self.grid.number(moment)}.", members, part)
             cursor = max(cursor or ZERO, moment + length)
 
@@ -613,7 +613,7 @@ class ScoreBuilder:
 
             first = members[0]
             if first.kind == "multi-measure-rest-event":
-                self.place_measure_rests(staff, moment, length)
+                self.place_measure_rests(staff, moment, length, number)
                 for e in members:
                     self.status[e.index] = "written"
                 last_group = None
@@ -629,6 +629,8 @@ class ScoreBuilder:
                     duration=length,
                     type_name=NOTE_TYPE_NAMES.get(int(d.get("log", 2))) if isinstance(d, dict) else None,
                     dots=int(d.get("dots", 0)) if isinstance(d, dict) else 0,
+                    voice=number,
+                    stem={1: "up", -1: "down"}.get(e.stem) if e.kind == "note-event" else None,
                 )
                 if scale != 1:
                     note.tuplet_actual, note.tuplet_normal = scale.denominator, scale.numerator
@@ -644,13 +646,15 @@ class ScoreBuilder:
                 self.articulation(built[0], art, group[0], part)
             for _ in range(stops):
                 if slur_stack:
-                    built[0].slur_stops.append(slur_stack.pop())
+                    closed = slur_stack.pop()
+                    staff.active_slurs[number].discard(closed)
+                    built[0].slur_stops.append(closed)
                 else:
-                    self.warn_once(("slur", moment, part), "slur-unmatched", "Encountered slur stop without an active slur.", [first], part)
+                    self.warn_once(("slur", moment, part, number), "slur-unmatched", "Encountered slur stop without an active slur.", [first], part)
             for _ in range(starts):
-                built[0].slur_starts.append(next_slur)
-                slur_stack.append(next_slur)
-                next_slur += 1
+                opened = staff.new_slur(number)
+                built[0].slur_starts.append(opened)
+                slur_stack.append(opened)
             for note in built:
                 if note.pitch is not None:
                     key = (note.pitch.step, note.pitch.alter, note.pitch.octave)
@@ -660,7 +664,7 @@ class ScoreBuilder:
                         active_ties.add(key)
                     else:
                         active_ties.discard(key)
-            last_group = self.place_notes(staff, moment, length, built, scale_of(members[0]))
+            last_group = self.place_notes(staff, moment, length, built, scale_of(members[0]), number)
 
     def articulation(self, note: Note, kind: str, record: Record, part: str) -> None:
         if kind in ARTICULATIONS:
@@ -674,11 +678,7 @@ class ScoreBuilder:
         else:
             self.warn_once(("articulation", kind), "unsupported-attachment", f"Articulation '{kind}' is not converted.", [record], part)
 
-    def place_forward(self, staff: StaffBuild, start: Fraction, end: Fraction) -> None:
-        for a, b in self.pieces(start, end):
-            self.place(staff, a, 2, ForwardItem(duration=b - a))
-
-    def place_measure_rests(self, staff: StaffBuild, start: Fraction, length: Fraction) -> None:
+    def place_measure_rests(self, staff: StaffBuild, start: Fraction, length: Fraction, voice: int = 1) -> None:
         for a, b in self.pieces(start, start + length):
             index = self.grid.index(a)
             m_start, m_end = self.grid.bounds(index)
@@ -687,10 +687,10 @@ class ScoreBuilder:
             t = a
             for piece, log, dots in shapes:
                 rest = Note(
-                    pitch=None, is_rest=True, duration=piece, dots=dots, measure_rest=whole,
+                    pitch=None, is_rest=True, duration=piece, dots=dots, measure_rest=whole, voice=voice,
                     type_name=NOTE_TYPE_NAMES.get(log) if log is not None else None,
                 )
-                self.place(staff, t, 2, NoteGroupItem(notes=[rest], duration=piece))
+                self.place(staff, t, 2, NoteGroupItem(notes=[rest], duration=piece), voice)
                 t += piece
 
     def pieces(self, start: Fraction, end: Fraction) -> list[tuple[Fraction, Fraction]]:
@@ -703,13 +703,13 @@ class ScoreBuilder:
             t = b
         return out
 
-    def place_notes(self, staff: StaffBuild, moment: Fraction, length: Fraction, notes: list[Note], scale: Fraction) -> NoteGroupItem:
+    def place_notes(self, staff: StaffBuild, moment: Fraction, length: Fraction, notes: list[Note], scale: Fraction, voice: int = 1) -> NoteGroupItem:
         """Place a note group, split at barlines into tied notes of plain values."""
 
         pieces = self.pieces(moment, moment + length)
         if len(pieces) == 1:
             group = NoteGroupItem(notes=notes, duration=length)
-            self.place(staff, moment, 2, group)
+            self.place(staff, moment, 2, group, voice)
             return group
         shapes: list[tuple[Fraction, Fraction, int, int]] = []
         for a, b in pieces:
@@ -725,6 +725,7 @@ class ScoreBuilder:
                     pitch=note.pitch, is_rest=note.is_rest, duration=duration,
                     type_name=NOTE_TYPE_NAMES.get(log), dots=dots,
                     tuplet_actual=note.tuplet_actual, tuplet_normal=note.tuplet_normal,
+                    voice=note.voice, stem=note.stem,
                 )
                 if first:
                     copy.tie_stop = note.tie_stop
@@ -735,7 +736,7 @@ class ScoreBuilder:
                 copy.tie_start = (not note.is_rest) and (note.tie_start if last else True)
                 copies.append(copy)
             group = NoteGroupItem(notes=copies, duration=duration)
-            self.place(staff, at, 2, group)
+            self.place(staff, at, 2, group, voice)
         return group
 
     # -- accounting --
@@ -781,38 +782,117 @@ class ScoreBuilder:
     # -- measures --
 
     def measures_for(self, staff: StaffBuild) -> list[Measure]:
-        notes = [p for p in staff.placed if isinstance(p.item, (NoteGroupItem, ForwardItem))]
-        if not any(isinstance(p.item, NoteGroupItem) for p in notes):
+        notes = [p for p in staff.placed if isinstance(p.item, NoteGroupItem)]
+        if not notes:
             return []
-        last = max(self.grid.index(p.moment) for p in notes)
-        measures = [Measure(number=i + 1) for i in range(last + 1)]
-        if self.grid.pickup:
-            measures[0].implicit = True
+        grid = self.grid
+        last = max(grid.index(p.moment) for p in notes)
+        by_measure: dict[int, dict[int, list[Placed]]] = defaultdict(lambda: defaultdict(list))
+        others: dict[int, list[Placed]] = defaultdict(list)
+        for p in staff.placed:
+            index = min(grid.index(p.moment), last)
+            if isinstance(p.item, NoteGroupItem):
+                by_measure[index][p.voice or 1].append(p)
+            else:
+                others[index].append(p)
+
         divisions = 1
-        for p in notes:
-            value = p.item.duration * 4
-            divisions = _lcm(divisions, value.denominator)
-        measures[0].items.append(AttributesItem(divisions=divisions))
-        filled = [ZERO] * len(measures)
-        for p in sorted(staff.placed, key=lambda p: (p.moment, p.order, p.seq)):
-            index = min(self.grid.index(p.moment), last)
-            measures[index].items.append(p.item)
-            if isinstance(p.item, (NoteGroupItem, ForwardItem)):
-                filled[index] += p.item.duration
+        for p in staff.placed:
+            start, _ = grid.bounds(min(grid.index(p.moment), last))
+            divisions = _lcm(divisions, ((p.moment - start) * 4).denominator)
+            if isinstance(p.item, NoteGroupItem):
+                divisions = _lcm(divisions, (p.item.duration * 4).denominator)
+        for index in range(last + 1):
+            start, end = grid.bounds(index)
+            divisions = _lcm(divisions, ((end - start) * 4).denominator)
+
+        measures = []
+        for index in range(last + 1):
+            measure = Measure(number=index + 1, implicit=index == 0 and grid.pickup)
+            measure.items = self.measure_items(staff, index, by_measure[index], others[index])
+            if index == 0:
+                measure.items.insert(0, AttributesItem(divisions=divisions))
+            measures.append(measure)
+
         for moment, style in staff.barlines.items():
-            index = self.grid.index(moment)
-            start, _ = self.grid.bounds(index)
+            index = grid.index(moment)
+            start, _ = grid.bounds(index)
             if moment == start and index > 0:
                 index -= 1
             if index <= last:
                 measures[index].right_barline = style
-        for index, measure in enumerate(measures):
-            start, end = self.grid.bounds(index)
-            if filled[index] > end - start:
-                message = f"Measure {measure.number} overfilled by {filled[index] - (end - start)}; preserving note order in output."
-                self.warnings.append(message)
-                self.issues.append(Issue(kind="measure-overfilled", message=message, part=staff.part_id, measure=measure.number))
         return measures
+
+    def measure_items(
+        self, staff: StaffBuild, index: int, voices: dict[int, list[Placed]], others: list[Placed]
+    ) -> list[MeasureItem]:
+        """One measure: its opening attributes, then each voice in turn, with
+        ``backup`` between voices and ``forward`` filling every silent span."""
+
+        start, end = self.grid.bounds(index)
+        numbers = sorted(voices)
+        streams = {v: sorted(voices[v], key=lambda p: (p.moment, p.seq)) for v in numbers}
+
+        def inside_note(v: int, moment: Fraction) -> bool:
+            return any(p.moment < moment < p.moment + p.item.duration for p in streams[v])
+
+        lead: list[MeasureItem] = []
+        assigned: dict[int, list[Placed]] = defaultdict(list)
+        for p in sorted(others, key=lambda p: (p.moment, p.order, p.seq)):
+            at_start = p.moment <= start
+            if isinstance(p.item, AttributesItem):
+                if at_start or not numbers:
+                    lead.append(p.item)
+                    continue
+                target = next((v for v in numbers if not inside_note(v, p.moment)), None)
+                if target is None:
+                    target = numbers[0]
+                    self.warn_once(
+                        ("attributes-mid-note", staff.part_id, index), "other",
+                        f"A clef, key or time change in measure {index + 1} of {staff.part_id} falls inside a note in every voice; it is written after that note.",
+                        part=staff.part_id,
+                    )
+                assigned[target].append(p)
+            else:
+                if p.voice in streams:
+                    assigned[p.voice].append(p)
+                elif at_start or not numbers:
+                    lead.append(p.item)
+                else:
+                    target = next((v for v in numbers if not inside_note(v, p.moment)), numbers[0])
+                    assigned[target].append(p)
+
+        items: list[MeasureItem] = list(lead)
+        if not numbers:
+            items.append(ForwardItem(duration=end - start, voice=1))
+            return items
+        for k, v in enumerate(numbers):
+            if k > 0:
+                items.append(BackupItem(duration=end - start))
+            entries = sorted(streams[v] + assigned[v], key=lambda p: (p.moment, p.order, p.seq))
+            t = start
+            for p in entries:
+                if isinstance(p.item, NoteGroupItem):
+                    if p.moment > t:
+                        items.append(ForwardItem(duration=p.moment - t, voice=v))
+                        t = p.moment
+                    items.append(p.item)
+                    t = max(t, p.moment + p.item.duration)
+                    continue
+                if p.moment > t:
+                    items.append(ForwardItem(duration=p.moment - t, voice=v))
+                    t = p.moment
+                if isinstance(p.item, DirectionItem):
+                    p.item.voice = v
+                    p.item.offset = p.moment - t if p.moment != t else None
+                items.append(p.item)
+            if t < end:
+                items.append(ForwardItem(duration=end - t, voice=v))
+            elif t > end:
+                message = f"Measure {index + 1} overfilled by {t - end} in voice {v}; preserving note order in output."
+                self.warnings.append(message)
+                self.issues.append(Issue(kind="measure-overfilled", message=message, part=staff.part_id, measure=index + 1))
+        return items
 
 
 def scale_of(record: Record) -> Fraction:

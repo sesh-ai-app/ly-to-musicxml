@@ -32,7 +32,7 @@ classifiers = [
 ]
 
 [project.optional-dependencies]
-test = ["pytest>=8", "jsonschema>=4"]
+test = ["pytest>=8", "jsonschema>=4", "hypothesis>=6"]
 
 [project.urls]
 Homepage = "https://github.com/xvb8/ly-to-musicxml"

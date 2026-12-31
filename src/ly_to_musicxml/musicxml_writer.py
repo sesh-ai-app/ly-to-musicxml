@@ -4,7 +4,7 @@ from fractions import Fraction
 from pathlib import Path
 import xml.etree.ElementTree as etree
 
-from .model import AttributesItem, BarlineItem, DirectionItem, ForwardItem, MeasureItem, MetronomeMark, Note, NoteGroupItem, OctaveShift, Part, Pitch, Score
+from .model import AttributesItem, BackupItem, BarlineItem, DirectionItem, ForwardItem, MeasureItem, MetronomeMark, Note, NoteGroupItem, OctaveShift, Part, Pitch, Score
 
 
 def write_score(score: Score, output_path: str | Path) -> None:
@@ -124,7 +124,12 @@ def _append_measure_item(measure_elem: etree.Element, item: MeasureItem, divisio
         _append_attributes(measure_elem, item)
         return
     if isinstance(item, DirectionItem):
-        _append_direction(measure_elem, item)
+        _append_direction(measure_elem, item, divisions)
+        return
+    if isinstance(item, BackupItem):
+        backup = etree.SubElement(measure_elem, "backup")
+        duration = etree.SubElement(backup, "duration")
+        duration.text = str(int(item.duration * 4 * divisions))
         return
     if isinstance(item, NoteGroupItem):
         _append_note_group(measure_elem, item, divisions)
@@ -205,7 +210,7 @@ def _attributes_have_content(item: AttributesItem) -> bool:
     )
 
 
-def _append_direction(measure_elem: etree.Element, item: DirectionItem) -> None:
+def _append_direction(measure_elem: etree.Element, item: DirectionItem, divisions: int = 1) -> None:
     if not any([item.words, item.dynamics, item.wedge, item.metronome, item.octave_shift]):
         return
     direction = etree.SubElement(measure_elem, "direction")
@@ -226,9 +231,6 @@ def _append_direction(measure_elem: etree.Element, item: DirectionItem) -> None:
     if item.metronome is not None:
         direction_type = etree.SubElement(direction, "direction-type")
         _append_metronome(direction_type, item.metronome)
-        if item.metronome.sound_tempo is not None:
-            sound = etree.SubElement(direction, "sound")
-            sound.set("tempo", f"{item.metronome.sound_tempo:g}")
 
     if item.wedge:
         direction_type = etree.SubElement(direction, "direction-type")
@@ -237,6 +239,17 @@ def _append_direction(measure_elem: etree.Element, item: DirectionItem) -> None:
     if item.octave_shift is not None:
         direction_type = etree.SubElement(direction, "direction-type")
         _append_octave_shift(direction_type, item.octave_shift)
+
+    # MusicXML order after the direction types: offset, voice, staff, sound.
+    if item.offset:
+        offset = etree.SubElement(direction, "offset")
+        offset.text = str(int(item.offset * 4 * divisions))
+    if item.voice is not None:
+        voice = etree.SubElement(direction, "voice")
+        voice.text = str(item.voice)
+    if item.metronome is not None and item.metronome.sound_tempo is not None:
+        sound = etree.SubElement(direction, "sound")
+        sound.set("tempo", f"{item.metronome.sound_tempo:g}")
 
 
 def _append_metronome(direction_type: etree.Element, metronome_mark: MetronomeMark) -> None:
@@ -293,12 +306,17 @@ def _append_note(measure_elem: etree.Element, note: Note, divisions: int, is_cho
     for _ in range(note.dots):
         etree.SubElement(note_elem, "dot")
 
+
     if note.tuplet_actual is not None and note.tuplet_normal is not None:
         time_mod = etree.SubElement(note_elem, "time-modification")
         actual_notes = etree.SubElement(time_mod, "actual-notes")
         actual_notes.text = str(note.tuplet_actual)
         normal_notes = etree.SubElement(time_mod, "normal-notes")
         normal_notes.text = str(note.tuplet_normal)
+
+    if note.stem and not note.is_rest:
+        stem = etree.SubElement(note_elem, "stem")
+        stem.text = note.stem
 
     _append_note_notations(note_elem, note)
 
