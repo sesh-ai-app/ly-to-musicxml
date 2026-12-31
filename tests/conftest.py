@@ -44,3 +44,36 @@ def lilypond() -> Path:
 @pytest.fixture()
 def fixtures() -> Path:
     return FIXTURES
+
+
+MUSICXML_SCHEMA = ROOT / "musicxml" / "schema" / "musicxml.xsd"
+
+
+_SCHEMA = None
+
+
+def validate_musicxml(path: Path) -> None:
+    """Check a file against the MusicXML XSD in this repository, with its xml and
+    xlink imports pointed at the local copies so validation runs offline."""
+
+    global _SCHEMA
+    import re
+
+    from lxml import etree
+
+    if _SCHEMA is None:
+        base = MUSICXML_SCHEMA.parent.resolve()
+        text = MUSICXML_SCHEMA.read_text(encoding="utf-8")
+        text = re.sub(
+            r'schemaLocation="[^"]*?(xml|xlink)\.xsd"',
+            lambda m: f'schemaLocation="{(base / (m.group(1) + ".xsd")).as_uri()}"',
+            text,
+        )
+        _SCHEMA = etree.XMLSchema(etree.fromstring(text.encode("utf-8"), base_url=base.as_uri() + "/"))
+    if not _SCHEMA.validate(etree.parse(str(path))):
+        raise AssertionError(f"{path.name} is not valid MusicXML: " + "; ".join(str(e) for e in list(_SCHEMA.error_log)[:5]))
+
+
+@pytest.fixture(scope="session")
+def musicxml_schema():
+    return validate_musicxml

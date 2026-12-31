@@ -18,6 +18,7 @@ import pytest
 from hypothesis import HealthCheck, given, settings
 from hypothesis import strategies as st
 
+from conftest import validate_musicxml
 from ly_to_musicxml import cli
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -29,6 +30,7 @@ def convert(source: Path, out_dir: Path, lilypond: Path) -> tuple[etree.Element,
     report_path = out_dir / "report.json"
     status = cli.main([str(source), "-o", str(out), "--report", str(report_path), "--strict", "--lilypond-bin", str(lilypond)])
     assert status == cli.EXIT_OK
+    validate_musicxml(out)
     return etree.parse(out).getroot(), json.loads(report_path.read_text(encoding="utf-8"))
 
 
