@@ -167,3 +167,9 @@ def test_installed_wheel_converts_a_score_outside_the_checkout(wheel, lilypond, 
         env=env, cwd=work, capture_output=True, text=True, check=True,
     ).stdout.strip()
     assert str(ROOT) not in located
+
+
+def test_release_version_is_0_2_0_everywhere(wheel):
+    assert wheel.name.startswith("ly_to_musicxml-0.2.0-")
+    changelog = (ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
+    assert changelog.split("\n## ")[1].startswith("0.2.0")

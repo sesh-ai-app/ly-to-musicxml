@@ -2,7 +2,7 @@
 
 Compiler-assisted conversion from LilyPond `.ly` files to MusicXML 4.0.
 
-This project has been manually validated from the local source tree, from TestPyPI, and from a real PyPI install.
+This is the sesh-ai-app fork of [xvb8/ly-to-musicxml](https://github.com/xvb8/ly-to-musicxml). Version 0.2.0 reads LilyPond's own timing of the music, writes every voice, keyboard staves, lyrics, figured bass, repeats, ornaments and grace notes, reports anything it can't write, and can update old sources with `convert-ly`. See `CHANGELOG.md`. Version 0.2.0 is not on PyPI; the `ly-to-musicxml` package there is upstream's 0.1.1.
 
 Unlike similar software, this program can parse dynamic LilyPond. It runs LilyPond itself in a no-print extraction mode, lets LilyPond resolve `\include` files and embedded Scheme, records every event as LilyPond times the music, then writes MusicXML from those records. This makes this program more reliable than other implementations for converting when the input is not entirely static.
 
@@ -10,10 +10,10 @@ An example conversion of Shostakovitch's 8th String Quartet is in this repositor
 
 ## Quick start
 
-Install the package:
+Install this fork from a commit:
 
-```powershell
-pip install ly-to-musicxml
+```sh
+pip install "ly-to-musicxml @ https://github.com/sesh-ai-app/ly-to-musicxml/archive/<commit>.tar.gz"
 ```
 
 Run a conversion:
@@ -40,12 +40,6 @@ The converter executes LilyPond during every run, so a missing or incompatible L
 For packaging, testing, and documentation tasks, use a standard CPython install or a normal virtual environment. Avoid using LilyPond's bundled Python as your main project interpreter because it does not include normal packaging tooling such as `pip`, `build`, or `twine`.
 
 ## Installation
-
-Install from PyPI:
-
-```powershell
-pip install ly-to-musicxml
-```
 
 Install from source in editable mode:
 
@@ -75,6 +69,18 @@ python -m ly_to_musicxml "input.ly" -o "output.musicxml"
 ```
 
 If `-o` is omitted, the converter writes the first output file next to the input using the same stem and a `.musicxml` extension.
+
+Useful options (all in `docs/cli.md`):
+
+```sh
+ly-to-musicxml piece.ly -o piece.musicxml \
+  --convert-ly \                     # update copies of old sources first
+  --report piece.report.json \       # everything written, warned about, or not written
+  --strict \                         # exit 3 if any note, rest, syllable or figure was not written
+  --lyrics-language de \             # xml:lang on every syllable
+  --expect-lilypond-version 2.27.6
+ly-to-musicxml piece.ly -o piece-unfolded.musicxml --unfold-repeats   # repeats played through, for comparing with MIDI
+```
 
 ## Approach
 
