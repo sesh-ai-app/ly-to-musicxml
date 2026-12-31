@@ -9,6 +9,10 @@ from .converter import ConversionError, convert_file
 from .lilypond import LilyPondError
 from .report import ReportData, has_dropped, write_report
 
+import re
+
+_BCP47 = re.compile(r"[A-Za-z]{2,8}(-[A-Za-z0-9]{1,8})*")
+
 # Exit statuses (Requirement 2.6, docs/cli.md). argparse exits with 2 on a usage error.
 EXIT_OK = 0
 EXIT_USAGE = 2
@@ -31,6 +35,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="Fail unless LilyPond reports exactly this version, for example 2.27.6.",
     )
     parser.add_argument(
+        "--lyrics-language",
+        metavar="TAG",
+        help="BCP 47 language tag (for example de or la) written as xml:lang on every lyric syllable.",
+    )
+    parser.add_argument(
         "--report",
         metavar="PATH",
         help="Write the Conversion_Report (JSON) to PATH, also when the conversion fails.",
@@ -46,6 +55,8 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    if args.lyrics_language is not None and not _BCP47.fullmatch(args.lyrics_language):
+        parser.error(f"--lyrics-language: {args.lyrics_language!r} is not a BCP 47 language tag")
     input_path = Path(args.input_file).expanduser().resolve()
 
     def finish(data: ReportData, status: int) -> int:
@@ -59,6 +70,7 @@ def main(argv: list[str] | None = None) -> int:
             output_path=args.output,
             lilypond_bin=args.lilypond_bin,
             expect_lilypond_version=args.expect_lilypond_version,
+            lyrics_language=args.lyrics_language,
         )
     except LilyPondError as exc:
         print(str(exc), file=sys.stderr)

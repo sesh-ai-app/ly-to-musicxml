@@ -33,6 +33,7 @@ def convert_file(
     lilypond_bin: str | Path | None = None,
     *,
     expect_lilypond_version: str | None = None,
+    lyrics_language: str | None = None,
 ) -> ConversionResult:
     input_file = Path(input_path).resolve()
     primary_output = Path(output_path).resolve() if output_path else input_file.with_suffix(".musicxml")
@@ -51,7 +52,7 @@ def convert_file(
         kind = "scheme" if line.startswith("Score contains embedded Scheme") else "lilypond-warning"
         report.general_issues.append(Issue(kind=kind, message=line))
 
-    parsed = build_document(extraction.books)
+    parsed = build_document(extraction.books, lyrics_language=lyrics_language)
 
     warnings = list(extraction.warnings)
     warnings.extend(parsed.warnings)

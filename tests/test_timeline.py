@@ -153,8 +153,9 @@ def test_what_is_not_printed_is_reported_or_left_out(lilypond, tmp_path):
     assert measure_items(root) == [("1", ["C4:1", "E4:1", "F4:1", "F4:1"])]  # NullVoice not written; percent unfolded
     dropped = {d["kind"]: d["counts"] for d in report["dropped"]}
     assert dropped["unsupported-node"]["notes"] == 1  # the grace note
-    assert dropped["outside-staff"]["syllables"] == 2  # the lyrics LilyPond translated
     assert dropped["not-translated"]["syllables"] == 1  # the syllable LilyPond dropped silently
+    assert "outside-staff" not in dropped  # the NullVoice's lyrics are written on the voice's notes
+    assert [t.text for t in root.iter("text")] == ["one", "two"]
     assert any(w["kind"] == "unsupported-node" and "percent" in w["message"] for w in report["warnings"])
 
 

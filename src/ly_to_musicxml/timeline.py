@@ -11,8 +11,9 @@ that never sound at the same time share one MusicXML voice, numbered in the orde
 the contexts were created, so the main line keeps voice 1 through a
 ``<< { } \\ { } >>`` passage. Each measure writes its voices one after another,
 with ``backup`` between them, and each voice is padded with ``forward`` so its
-durations add up to the measure. Lyrics, figured bass and grace notes are still
-reported as dropped.
+durations add up to the measure. Lyrics (task F8) are attached to the note LilyPond sets each syllable under: the
+note in the associated voice that starts at the syllable's moment. Figured bass and
+grace notes are still reported as dropped.
 """
 
 from __future__ import annotations
@@ -32,6 +33,7 @@ from .model import (
     DirectionItem,
     ForwardItem,
     Issue,
+    Lyric,
     Measure,
     MeasureItem,
     MetronomeMark,
@@ -86,13 +88,13 @@ QUIET_EVENTS = {
 ZERO = Fraction(0)
 
 
-def build_document(books: Iterable[BookRecords]) -> ParsedDocument:
+def build_document(books: Iterable[BookRecords], lyrics_language: str | None = None) -> ParsedDocument:
     parsed: list[Book] = []
     warnings: list[str] = []
     for book in books:
         scores = []
         for records in book.scores:
-            score = ScoreBuilder(records, book.header).build()
+            score = ScoreBuilder(records, book.header, lyrics_language).build()
             warnings.extend(score.warnings)
             scores.append(score)
         parsed.append(Book(index=book.number, header=_text_header(book.header), scores=scores))
@@ -343,8 +345,15 @@ class StaffBuild:
 
 
 class ScoreBuilder:
-    def __init__(self, records: ScoreRecords, book_header: dict[str, Any]) -> None:
+    def __init__(self, records: ScoreRecords, book_header: dict[str, Any], lyrics_language: str | None = None) -> None:
         self.r = records
+        self.lyrics_language = lyrics_language
+        # (voice context, moment) -> the first written Note sounding there, and
+        # the notes of each voice context in time order, for lyrics.
+        self.note_at: dict[tuple[int, Fraction], Note] = {}
+        self.voice_notes: dict[int, list[tuple[Fraction, Note]]] = defaultdict(list)
+        # A note split at barlines: the original note -> its later tied pieces.
+        self.continuations: dict[int, list[Note]] = defaultdict(list)
         self.header = {**_text_header(book_header), **_text_header(records.header)}
         self.issues: list[Issue] = []
         self.warnings: list[str] = []
@@ -439,6 +448,7 @@ class ScoreBuilder:
         self.builds = builds
 
         voices_by_staff: dict[int, list[int]] = defaultdict(list)
+        lyric_contexts: list[int] = []
         for number, events in sorted(self.by_ctx.items()):
             ctx = contexts.get(number)
             content = [e for e in events if e.kind in CONTENT_KINDS]
@@ -454,6 +464,8 @@ class ScoreBuilder:
             )
             if is_voice:
                 voices_by_staff[home].append(number)
+            elif ctx.type == "Lyrics":
+                lyric_contexts.append(number)
             elif content:
                 where = ctx.label
                 self.issue(
@@ -477,6 +489,8 @@ class ScoreBuilder:
             self.part_names(part)
         for build in builds.values():
             self.build_staff(build, voices_by_staff.get(build.number, []))
+        self.voices_by_staff = voices_by_staff
+        self.attach_lyrics(lyric_contexts)
 
         self.account()
 
@@ -736,6 +750,7 @@ class ScoreBuilder:
             built: list[Note] = []
             for e in members:
                 d = e.props.get("duration") or {}
+                is_note = e.kind == "note-event"
                 scale = fraction(d.get("scale") if isinstance(d, dict) else 1) or Fraction(1)
                 note = Note(
                     pitch=None if e.kind != "note-event" else _pitch(e.props),
@@ -757,6 +772,8 @@ class ScoreBuilder:
                         self.articulation(note, str(a.get("type")), e, part)
                 built.append(note)
                 self.status[e.index] = "written"
+                if is_note and (e.ctx, moment) not in self.note_at:
+                    self.note_at[(e.ctx, moment)] = note
             for art in group_arts:
                 self.articulation(built[0], art, group[0], part)
             for _ in range(stops):
@@ -798,6 +815,128 @@ class ScoreBuilder:
             [e], staff.part_id,
         )
         return staff.staff_number
+
+    # -- lyrics --
+
+    def attach_lyrics(self, lyric_contexts: list[int]) -> None:
+        """Attach every syllable to its note (lilypond-conversion Requirement 5).
+
+        A Lyrics context names its voice through ``associatedVoiceContext``,
+        which changes with ``\\set associatedVoice``. ``\\addlyrics`` names a
+        Staff instead; then any voice on that staff with a note at the syllable's
+        moment is used. A Lyrics context with no voice (its own durations) uses
+        the nearest staff above it. Lines are numbered per voice, in the order
+        their Lyrics contexts were created.
+        """
+
+        for number, notes in self.note_at.items():
+            self.voice_notes[number[0]].append((number[1], notes))
+        for v in self.voice_notes.values():
+            v.sort(key=lambda pair: pair[0])
+        line_number: dict[int, dict[int, int]] = defaultdict(dict)  # voice ctx -> lyrics ctx -> number
+        staves = sorted(self.builds)
+        for lyr in sorted(lyric_contexts):
+            props = sorted((p for p in self.r.properties if p.ctx == lyr), key=lambda p: (p.moment.main, p.index))
+            associations = [(p.moment.main, p.props.get("value")) for p in props if p.kind == "associatedVoiceContext"]
+            stanza = next((_text(e.props.get("text")) for e in self.by_ctx[lyr] if e.kind == "stanza-event"), None)
+            if stanza is None:
+                stanza = next((_text(p.props.get("value")) for p in props if p.kind == "stanza"), None)
+            events = sorted(self.by_ctx[lyr], key=lambda e: (e.moment.key(), e.index))
+            syllables = [e for e in events if e.kind == "lyric-event"]
+            hyphen_at = {e.moment.main for e in events if e.kind == "hyphen-event"}
+            extend_at = {e.moment.main for e in events if e.kind == "extender-event"}
+            above = max((n for n in staves if n < lyr), default=staves[0] if staves else None)
+
+            previous_hyphen = False
+            placed: list[tuple[int, Fraction, Lyric]] = []
+            for e in syllables:
+                moment = e.moment.main
+                target = None
+                for at, value in associations:
+                    if at <= moment and isinstance(value, dict):
+                        target = int(value["n"])
+                text = e.props.get("text")
+                text = text if isinstance(text, str) else ""
+                if text.strip() == "":
+                    # "_" in lyrics: a melisma placeholder, not a syllable. It
+                    # takes no note's text and keeps the word going.
+                    self.status[e.index] = "written"
+                    continue
+                voice_ctx, note = self.find_note(target, moment, above)
+                hyphen = moment in hyphen_at
+                syllabic = ("middle" if previous_hyphen else "begin") if hyphen else ("end" if previous_hyphen else "single")
+                previous_hyphen = hyphen
+                if note is None:
+                    self.issue(
+                        "lyric-unaligned",
+                        f"No note starts under the syllable {text!r} in measure {self.grid.number(moment)}; it was not written.",
+                        [e],
+                        dropped=True,
+                    )
+                    continue
+                lines = line_number[voice_ctx]
+                if lyr not in lines:
+                    lines[lyr] = len(lines) + 1
+                pieces = text.split("~")
+                parts = self.elision_parts(pieces, syllabic) if len(pieces) > 1 else [(text, syllabic)]
+                lyric = Lyric(number=lines[lyr], parts=parts, name=stanza, language=self.lyrics_language)
+                if moment in extend_at:
+                    lyric.extend = "start"
+                note.lyrics.append(lyric)
+                self.status[e.index] = "written"
+                placed.append((voice_ctx, moment, lyric))
+            self.close_extenders(placed, syllables)
+
+    @staticmethod
+    def elision_parts(pieces: list[str], syllabic: str) -> list[tuple[str, str | None]]:
+        """An elision joins words: the first piece ends a word only if the
+        syllable is ``end`` or ``single``; the last starts one only if it is
+        ``begin`` or ``single``."""
+
+        first = {"single": "single", "begin": "single", "middle": "end", "end": "end"}[syllabic]
+        last = {"single": "single", "begin": "begin", "middle": "begin", "end": "single"}[syllabic]
+        return [(pieces[0], first), *[(p, "single") for p in pieces[1:-1]], (pieces[-1], last)]
+
+    def find_note(self, target: int | None, moment: Fraction, above: int | None) -> tuple[int | None, Note | None]:
+        """The voice context and note a syllable at ``moment`` goes on."""
+
+        ctx = self.r.contexts.get(target) if target is not None else None
+        if ctx is not None and ctx.type not in STAFF_TYPES and ctx.number in self.r.contexts:
+            note = self.note_at.get((target, moment))
+            if note is not None:
+                return target, note
+            if ctx.type == "NullVoice":
+                staff = self.staff_of(target)
+                return self.note_on_staff(staff, moment)
+            return target, None
+        staff = target if ctx is not None and ctx.type in STAFF_TYPES else above
+        return self.note_on_staff(staff, moment)
+
+    def note_on_staff(self, staff: int | None, moment: Fraction) -> tuple[int | None, Note | None]:
+        for voice in self.voices_by_staff.get(staff, []) if staff is not None else []:
+            note = self.note_at.get((voice, moment))
+            if note is not None:
+                return voice, note
+        return None, None
+
+    def close_extenders(self, placed: list[tuple[int, Fraction, Lyric]], syllables: list[Record]) -> None:
+        """An extender ends on the last note of its voice before the next syllable
+        of the line. If that is a later note, it gets ``extend type="stop"``."""
+
+        for k, (voice_ctx, moment, lyric) in enumerate(placed):
+            if lyric.extend != "start":
+                continue
+            following = placed[k + 1][1] if k + 1 < len(placed) else None
+            notes = [n for at, n in self.voice_notes.get(voice_ctx, []) if at >= moment and (following is None or at < following)]
+            if not notes:
+                continue
+            last = notes[-1]
+            pieces = self.continuations.get(id(last), [])
+            if pieces:
+                last = pieces[-1]
+            elif len(notes) == 1:
+                continue  # the extender ends on the syllable's own note
+            last.lyrics.append(Lyric(number=lyric.number, parts=[], name=lyric.name, extend_only=True))
 
     def articulation(self, note: Note, kind: str, record: Record, part: str) -> None:
         if kind in ARTICULATIONS:
@@ -850,23 +989,27 @@ class ScoreBuilder:
                 shapes.append((a, piece * scale, log, dots))
                 a += piece * scale
         group = None
+        source_ties = {id(note): note.tie_start for note in notes}
         for k, (at, duration, log, dots) in enumerate(shapes):
             first, last = k == 0, k == len(shapes) - 1
             copies = []
             for note in notes:
-                copy = Note(
-                    pitch=note.pitch, is_rest=note.is_rest, duration=duration,
-                    type_name=NOTE_TYPE_NAMES.get(log), dots=dots,
-                    tuplet_actual=note.tuplet_actual, tuplet_normal=note.tuplet_normal,
-                    voice=note.voice, stem=note.stem, staff=note.staff,
-                )
+                tie_start = (not note.is_rest) and (source_ties[id(note)] if last else True)
                 if first:
-                    copy.tie_stop = note.tie_stop
-                    copy.slur_starts, copy.slur_stops = note.slur_starts, note.slur_stops
-                    copy.articulations, copy.technicals, copy.fermata = note.articulations, note.technicals, note.fermata
+                    # The original note object is written as the first piece, so
+                    # anything attached to it later (lyrics) is written too.
+                    copy = note
+                    copy.duration, copy.type_name, copy.dots = duration, NOTE_TYPE_NAMES.get(log), dots
                 else:
+                    copy = Note(
+                        pitch=note.pitch, is_rest=note.is_rest, duration=duration,
+                        type_name=NOTE_TYPE_NAMES.get(log), dots=dots,
+                        tuplet_actual=note.tuplet_actual, tuplet_normal=note.tuplet_normal,
+                        voice=note.voice, stem=note.stem, staff=note.staff,
+                    )
                     copy.tie_stop = not note.is_rest
-                copy.tie_start = (not note.is_rest) and (note.tie_start if last else True)
+                    self.continuations[id(note)].append(copy)
+                copy.tie_start = tie_start
                 copies.append(copy)
             group = NoteGroupItem(notes=copies, duration=duration)
             self.place(staff, at, 2, group, voice)
