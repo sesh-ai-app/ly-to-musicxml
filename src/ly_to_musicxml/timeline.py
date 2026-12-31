@@ -720,10 +720,17 @@ class ScoreBuilder:
         moments = sorted(groups)
         active_ties: set[tuple] = set()
         slur_stack: list[int] = []
+        tuplets: list[int] = []  # numbers of the open tuplets, outermost first
         last_group: NoteGroupItem | None = None
         cursor = None
         for moment in moments:
             group = groups[moment]
+            # A tuplet that stops here ended with the previous note.
+            for e in group:
+                if e.kind == "tuplet-span-event" and fraction(e.props.get("span-direction")) == 1 and tuplets:
+                    closed = tuplets.pop()
+                    if last_group is not None and last_group.notes:
+                        last_group.notes[0].tuplet_stops.append(closed)
             notes = [e for e in group if e.kind == "note-event"]
             rests = [e for e in group if e.kind in ("rest-event", "multi-measure-rest-event")]
             sounding = notes or rests
@@ -794,6 +801,15 @@ class ScoreBuilder:
                     self.note_at[(e.ctx, moment)] = note
             for art in group_arts:
                 self.articulation(built[0], art, group[0], part)
+            for e in group:
+                if e.kind == "tuplet-span-event" and fraction(e.props.get("span-direction")) == -1:
+                    numerator, denominator = e.props.get("numerator"), e.props.get("denominator")
+                    if isinstance(numerator, int) and isinstance(denominator, int):
+                        # Depth d of voice k (of n in the part) is k + d * n, so
+                        # tuplets that overlap in different voices never share a number.
+                        k = staff.part.voice_numbers.index(number) + 1 if number in staff.part.voice_numbers else 1
+                        tuplets.append(k + len(tuplets) * max(1, len(staff.part.voice_numbers)))
+                        built[0].tuplet_starts.append((tuplets[-1], denominator, numerator))
             for _ in range(stops):
                 if slur_stack:
                     closed = slur_stack.pop()

@@ -392,6 +392,8 @@ def _append_note_notations(note_elem: etree.Element, note: Note) -> None:
             note.technicals,
             note.fermata,
             note.breath_mark,
+            note.tuplet_starts,
+            note.tuplet_stops,
         ]
     )
     if not needs_notations:
@@ -406,6 +408,15 @@ def _append_note_notations(note_elem: etree.Element, note: Note) -> None:
         etree.SubElement(notations, "slur", type="stop", number=str(number))
     for number in note.slur_starts:
         etree.SubElement(notations, "slur", type="start", number=str(number))
+    for number in note.tuplet_stops:
+        etree.SubElement(notations, "tuplet", type="stop", number=str(number))
+    for number, actual, normal in note.tuplet_starts:
+        tuplet = etree.SubElement(notations, "tuplet", type="start", number=str(number))
+        # A nested tuplet's own ratio differs from the note's time-modification
+        # (the product of every level), so it is written out.
+        if (actual, normal) != (note.tuplet_actual, note.tuplet_normal):
+            etree.SubElement(etree.SubElement(tuplet, "tuplet-actual"), "tuplet-number").text = str(actual)
+            etree.SubElement(etree.SubElement(tuplet, "tuplet-normal"), "tuplet-number").text = str(normal)
 
     if note.articulations or note.breath_mark:
         articulations = etree.SubElement(notations, "articulations")
