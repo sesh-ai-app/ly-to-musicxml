@@ -83,7 +83,51 @@
           "type": "boolean"
         },
         "files": {
-          "type": "array"
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "path": {
+                "type": "string"
+              },
+              "declared": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "convertedTo": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "ran": {
+                "type": "boolean"
+              },
+              "reason": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "warnings": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              }
+            },
+            "required": [
+              "path",
+              "declared",
+              "convertedTo",
+              "ran",
+              "reason",
+              "warnings"
+            ],
+            "additionalProperties": false
+          }
         }
       },
       "required": [

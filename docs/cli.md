@@ -20,6 +20,9 @@ python -m ly_to_musicxml "input.ly" -o "output.musicxml"
 - `--expect-lilypond-version VERSION`: fail unless LilyPond reports exactly `VERSION` (for example `2.27.6`)
 - `--lyrics-language TAG`: a BCP 47 tag (for example `de`, `la`) written as `xml:lang` on every lyric syllable. Without it, no language is written
 - `--unfold-repeats`: write every repeat unfolded, as LilyPond's `\unfoldRepeats` does. The report marks each output `unfolded`
+- `--convert-ly`: update copies of the input and its included files with `convert-ly` when their `\version` is older than the LilyPond that runs. The originals are not changed
+- `--keep-converted DIR`: with `--convert-ly`, keep the updated copies in `DIR`, which must be empty or not exist
+- `--assume-version VERSION`: with `--convert-ly`, convert a main file that has no `\version` as if written for `VERSION`
 - `--report PATH`: write the Conversion_Report, a JSON file described by `docs/conversion-report.schema.json`. It is written whenever the conversion gets past argument parsing, including when LilyPond or the converter fails
 - `--strict`: exit with status `3` if any notes, rests, lyric syllables or bass figures were not written (Dropped_Music). The MusicXML and the report are still written
 

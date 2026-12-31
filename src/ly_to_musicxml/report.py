@@ -81,6 +81,7 @@ class ReportData:
     status: str = "converted"
     error: str | None = None
     unfolded: bool = False
+    convert_ly: dict[str, Any] | None = None
 
 
 def declared_version(path: Path) -> str | None:
@@ -181,7 +182,7 @@ def build_report(data: ReportData) -> dict[str, Any]:
             "version": data.lilypond_version,
             "binary": str(data.lilypond_binary) if data.lilypond_binary else None,
         },
-        "convertLy": {"ran": False, "files": []},
+        "convertLy": data.convert_ly or {"ran": False, "files": []},
         "outputs": outputs,
         "warnings": warnings,
         "dropped": dropped,
