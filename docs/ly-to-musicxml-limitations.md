@@ -16,6 +16,7 @@ Scope note: this audit covers the converter surface reviewed in this prompt, not
 | src/ly_to_musicxml/lily/record-events.ily | audited | 2026-12-30 |
 | src/ly_to_musicxml/model.py | audited | 2026-04-30 |
 | src/ly_to_musicxml/report.py | audited | 2026-12-30 |
+| src/ly_to_musicxml/convert_ly.py | audited | 2026-12-30 |
 | src/ly_to_musicxml/musicxml_writer.py | audited | 2026-05-02 |
 | python-ly/ly/xml/xml-export-init.ly | audited | 2026-04-30 |
 | tests/fixtures/minimal.ly | audited | 2026-04-30 |
@@ -63,6 +64,15 @@ Runs LilyPond with the event recorder (`lily/record-events.ily`) and `-dno-print
 
 LilyPond is found from `--lilypond-bin`, `LY_TO_MUSICXML_LILYPOND_BIN` or `PATH`, with no machine-specific default, and its version is read from `lilypond --version`. The wrapper declares that version. Scores with no length are not translated.
 
+## src/ly_to_musicxml/convert_ly.py
+
+With `--convert-ly`, copies the input and every file it `\include`s (found next to the including file, then next to the main file) into a working directory with the same relative paths, and updates each copy whose `\version` is older than LilyPond with that installation's `convert-ly`. The originals are never changed. `--keep-converted DIR` keeps the copies.
+
+- An included file with no `\version` is converted from the main file's version. A main file with no `\version` is converted only with `--assume-version VERSION`; otherwise it runs as it is and the report says why.
+- The report lists, per file, the declared version, the version converted to, and every message `convert-ly` printed, including the rules it could not apply ("Not smart enough to convert ..."), which may need a manual fix.
+- Issues name the original files, but their line numbers refer to the converted text.
+- Includes of LilyPond's own files (`articulate.ly` and similar) are not copied or converted.
+
 ## src/ly_to_musicxml/lily/record-events.ily
 
 The event recorder (MIT). It adds an engraver to every score, staff, voice, lyrics and figured-bass context and writes one JSON line per event, with its moment, bar, position in the bar, context and source location, plus the book and score headers and an inventory of the source's notes, rests, syllables and figures. Percent and tremolo repeats are unfolded before translation; the music is copied for that only when the score has such a repeat, because copying is slow. Each score is processed the normal way, not with translation only (`ly:run-translator`), which fails on some input in 2.27.6, for example dotted rests. Properties are read at the end of each time step.
@@ -106,7 +116,6 @@ Builds the Conversion_Report (`--report`), described by `docs/conversion-report.
 
 Known limits:
 
-- `convertLy` is always `{"ran": false}` until `--convert-ly` exists.
 - Voice counts are per staff of each part: `found` and `written` are the number of MusicXML voices on that staff.
 
 ## src/ly_to_musicxml/model.py

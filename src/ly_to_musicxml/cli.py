@@ -6,6 +6,7 @@ import sys
 import traceback
 
 from .converter import ConversionError, convert_file
+from .convert_ly import ConvertLyError
 from .lilypond import LilyPondError
 from .report import ReportData, has_dropped, write_report
 
@@ -45,6 +46,21 @@ def build_parser() -> argparse.ArgumentParser:
         help="Write every repeat unfolded, as LilyPond's \\unfoldRepeats does (for comparing with MIDI).",
     )
     parser.add_argument(
+        "--convert-ly",
+        action="store_true",
+        help="Update copies of the input and its included files with convert-ly when their \\version is older than LilyPond's. The originals are not changed.",
+    )
+    parser.add_argument(
+        "--keep-converted",
+        metavar="DIR",
+        help="With --convert-ly, write the updated copies to DIR (which must be empty or not exist).",
+    )
+    parser.add_argument(
+        "--assume-version",
+        metavar="VERSION",
+        help="With --convert-ly, convert a main file with no \\version as if written for VERSION.",
+    )
+    parser.add_argument(
         "--report",
         metavar="PATH",
         help="Write the Conversion_Report (JSON) to PATH, also when the conversion fails.",
@@ -62,6 +78,10 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if args.lyrics_language is not None and not _BCP47.fullmatch(args.lyrics_language):
         parser.error(f"--lyrics-language: {args.lyrics_language!r} is not a BCP 47 language tag")
+    if (args.keep_converted or args.assume_version) and not args.convert_ly:
+        parser.error("--keep-converted and --assume-version need --convert-ly")
+    if args.assume_version is not None and not re.fullmatch(r"\d+\.\d+(\.\d+)?", args.assume_version):
+        parser.error(f"--assume-version: {args.assume_version!r} is not a LilyPond version")
     input_path = Path(args.input_file).expanduser().resolve()
 
     def finish(data: ReportData, status: int) -> int:
@@ -77,8 +97,11 @@ def main(argv: list[str] | None = None) -> int:
             expect_lilypond_version=args.expect_lilypond_version,
             lyrics_language=args.lyrics_language,
             unfold_repeats=args.unfold_repeats,
+            convert_ly=args.convert_ly,
+            keep_converted=args.keep_converted,
+            assume_version=args.assume_version,
         )
-    except LilyPondError as exc:
+    except (LilyPondError, ConvertLyError) as exc:
         print(str(exc), file=sys.stderr)
         return finish(ReportData(input_path=input_path, status="lilypond-failed", error=_tail(str(exc))), EXIT_LILYPOND)
     except ConversionError as exc:

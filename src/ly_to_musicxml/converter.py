@@ -3,8 +3,11 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from pathlib import Path
 import shutil
+import tempfile
 
-from .lilypond import record_events
+from . import convert_ly as convert_ly_module
+
+from .lilypond import lilypond_version, record_events, resolve_lilypond_binary, check_lilypond_version
 from .model import Issue
 from .musicxml_writer import write_score
 from .timeline import build_document
@@ -35,12 +38,41 @@ def convert_file(
     expect_lilypond_version: str | None = None,
     lyrics_language: str | None = None,
     unfold_repeats: bool = False,
+    convert_ly: bool = False,
+    keep_converted: str | Path | None = None,
+    assume_version: str | None = None,
 ) -> ConversionResult:
     input_file = Path(input_path).resolve()
     primary_output = Path(output_path).resolve() if output_path else input_file.with_suffix(".musicxml")
+    if not convert_ly:
+        return _convert(input_file, primary_output, lilypond_bin, expect_lilypond_version, lyrics_language, unfold_repeats, None)
+
+    lilypond = resolve_lilypond_binary(lilypond_bin)
+    version = lilypond_version(lilypond)
+    check_lilypond_version(version, expect_lilypond_version)
+    if keep_converted is not None:
+        work = Path(keep_converted).resolve()
+        if work.exists() and any(work.iterdir()):
+            raise convert_ly_module.ConvertLyError(f"--keep-converted directory is not empty: {work}")
+        conversion = convert_ly_module.prepare(input_file, lilypond, version, work, assume_version=assume_version)
+        return _convert(input_file, primary_output, lilypond, expect_lilypond_version, lyrics_language, unfold_repeats, conversion)
+    with tempfile.TemporaryDirectory(prefix="ly-to-musicxml-convert-") as temp:
+        conversion = convert_ly_module.prepare(input_file, lilypond, version, Path(temp), assume_version=assume_version)
+        return _convert(input_file, primary_output, lilypond, expect_lilypond_version, lyrics_language, unfold_repeats, conversion)
+
+
+def _convert(
+    input_file: Path,
+    primary_output: Path,
+    lilypond_bin: str | Path | None,
+    expect_lilypond_version: str | None,
+    lyrics_language: str | None,
+    unfold_repeats: bool,
+    conversion: "convert_ly_module.Conversion | None",
+) -> ConversionResult:
 
     extraction = record_events(
-        input_file,
+        conversion.main if conversion is not None else input_file,
         lilypond_bin=lilypond_bin,
         expect_lilypond_version=expect_lilypond_version,
         unfold_repeats=unfold_repeats,
@@ -51,11 +83,15 @@ def convert_file(
         lilypond_binary=extraction.lilypond_path,
         lilypond_version=extraction.lilypond_version,
     )
+    if conversion is not None:
+        report.convert_ly = {"ran": conversion.ran, "files": [f.to_json() for f in conversion.files]}
     for line in extraction.warnings:
         kind = "scheme" if line.startswith("Score contains embedded Scheme") else "lilypond-warning"
         report.general_issues.append(Issue(kind=kind, message=line))
 
     parsed = build_document(extraction.books, lyrics_language=lyrics_language, unfolded=unfold_repeats)
+    if conversion is not None:
+        _point_at_originals(parsed, report, conversion)
 
     warnings = list(extraction.warnings)
     warnings.extend(parsed.warnings)
@@ -101,6 +137,26 @@ def convert_file(
         lilypond_version=extraction.lilypond_version,
         report=report,
     )
+
+
+def _point_at_originals(parsed, report: ReportData, conversion: "convert_ly_module.Conversion") -> None:
+    """Issues name the original files, not the working copies. Line numbers
+    refer to the convert-ly output, which can differ from the original."""
+
+    names = {str(copy): str(original) for copy, original in conversion.originals.items()}
+
+    def fix(issue: Issue) -> None:
+        if issue.origin and issue.origin.get("file") in names:
+            issue.origin = {**issue.origin, "file": names[issue.origin["file"]]}
+        for copy, original in names.items():
+            issue.message = issue.message.replace(copy, original)
+
+    for issue in report.general_issues:
+        fix(issue)
+    for book in parsed.books:
+        for score in book.scores:
+            for issue in score.issues:
+                fix(issue)
 
 
 def _additional_output_path(primary_output: Path, book_index: int, score_index: int) -> Path:
