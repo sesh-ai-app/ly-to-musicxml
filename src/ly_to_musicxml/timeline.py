@@ -1397,6 +1397,13 @@ class ScoreBuilder:
                 self.seq += 1
                 self.middle_barlines[part.part_id][index].append(Placed(moment, 0 if closing else 1, self.seq, item))
 
+    @staticmethod
+    def staff_of_voice(part: PartBuild, voice: int) -> int | None:
+        for b in part.staves:
+            if b.voice_base < voice <= b.voice_base + b.voices_found:
+                return b.staff_number
+        return None
+
     def merge_shared(self, part: PartBuild, others: list[Placed]) -> list[Placed]:
         """In a part with several staves, a key or time that every staff has at
         the same moment is written once, for all staves."""
@@ -1458,9 +1465,10 @@ class ScoreBuilder:
                 if at_start or not numbers:
                     lead.append(p.item)
                     continue
-                target = next((v for v in numbers if not inside_note(v, p.moment)), None)
+                own = [v for v in numbers if self.staff_of_voice(part, v) == p.item.staff] if p.item.staff is not None else []
+                target = next((v for v in own + numbers if not inside_note(v, p.moment)), None)
                 if target is None:
-                    target = numbers[0]
+                    target = (own or numbers)[0]
                     self.warn_once(
                         ("attributes-mid-note", part.part_id, index), "other",
                         f"A clef, key or time change in measure {index + 1} of {part.part_id} falls inside a note in every voice; it is written after that note.",

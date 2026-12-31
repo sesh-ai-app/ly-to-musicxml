@@ -71,7 +71,7 @@ The event recorder (MIT). It adds an engraver to every score, staff, voice, lyri
 
 `events.py` reads the recorder's records. `timeline.py` builds parts, a measure grid and the written notes from them, and accounts for every note, rest, syllable and figure: each one is written, reported as Dropped_Music, or knowingly left out (`NullVoice` notes, which exist only to carry lyrics, and the silent rests the part combiner generates).
 
-Pitch accidentals are converted from LilyPond's internal alteration units to MusicXML semitone alter values. Ottava is written as true pitches plus a semantic `<octave-shift>` direction. Notes that cross a barline are split and tied. Clefs come from LilyPond's clef properties (`clefGlyph`, `clefPosition`, `clefTransposition`); key modes come from the key's tonic and accidentals.
+Pitch accidentals are converted from LilyPond's internal alteration units to MusicXML semitone alter values. Ottava is written as true pitches plus a semantic `<octave-shift>` direction. Notes that cross a barline are split and tied. Clefs come from LilyPond's clef properties (`clefGlyph`, `clefPosition`, `clefTransposition`), so every clef LilyPond knows is written by its sign, line and octave change (tested: treble, violin, french, `treble_8`, `treble^8`, `treble_15`, soprano, mezzosoprano, alto, tenor, baritone, varbaritone, bass, `bass_8`, subbass, percussion). A clef change is written right before the note it precedes, in a voice of its own staff; key modes come from the key's tonic and accidentals.
 
 Known limits:
 
