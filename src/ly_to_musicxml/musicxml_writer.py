@@ -4,7 +4,7 @@ from fractions import Fraction
 from pathlib import Path
 import xml.etree.ElementTree as etree
 
-from .model import AttributesItem, BackupItem, BarlineItem, DirectionItem, ForwardItem, MeasureItem, MetronomeMark, Note, NoteGroupItem, OctaveShift, Part, Pitch, Score
+from .model import AttributesItem, BackupItem, BarlineItem, DirectionItem, FiguredBassItem, ForwardItem, MeasureItem, MetronomeMark, Note, NoteGroupItem, OctaveShift, Part, Pitch, Score
 
 
 def write_score(score: Score, output_path: str | Path) -> None:
@@ -155,8 +155,26 @@ def _append_measure_item(measure_elem: etree.Element, item: MeasureItem, divisio
         forward = etree.SubElement(measure_elem, "forward")
         duration = etree.SubElement(forward, "duration")
         duration.text = str(int(item.duration * 4 * divisions))
-        voice = etree.SubElement(forward, "voice")
-        voice.text = str(item.voice)
+        if item.voice is not None:
+            voice = etree.SubElement(forward, "voice")
+            voice.text = str(item.voice)
+        return
+    if isinstance(item, FiguredBassItem):
+        figured = etree.SubElement(measure_elem, "figured-bass")
+        if item.parentheses:
+            figured.set("parentheses", "yes")
+        for figure in item.figures:
+            element = etree.SubElement(figured, "figure")
+            if figure.prefix:
+                etree.SubElement(element, "prefix").text = figure.prefix
+            if figure.number is not None:
+                etree.SubElement(element, "figure-number").text = str(figure.number)
+            if figure.suffix:
+                etree.SubElement(element, "suffix").text = figure.suffix
+            if figure.extend:
+                etree.SubElement(element, "extend", type=figure.extend)
+        if item.duration > 0:
+            etree.SubElement(figured, "duration").text = str(int(item.duration * 4 * divisions))
         return
     if isinstance(item, BarlineItem):
         return

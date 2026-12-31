@@ -104,10 +104,31 @@ class NoteGroupItem(MeasureItem):
 
 @dataclass(slots=True)
 class ForwardItem(MeasureItem):
-    """Time in a voice where nothing is written (MusicXML ``forward``)."""
+    """Time in a voice where nothing is written (MusicXML ``forward``). A
+    forward with no voice moves the position for figured bass only."""
 
     duration: Fraction
-    voice: int = 1
+    voice: int | None = 1
+
+
+@dataclass(slots=True)
+class Figure:
+    """One figure of a figured-bass group, top to bottom. ``number`` is None for
+    an accidental alone (``<_+>``), an empty group (``<_>``) or a continuation."""
+
+    number: int | None = None
+    prefix: str | None = None
+    suffix: str | None = None
+    extend: str | None = None  # start, continue or stop
+
+
+@dataclass(slots=True)
+class FiguredBassItem(MeasureItem):
+    """A figured-bass group at the current position; it does not advance time."""
+
+    figures: list[Figure]
+    duration: Fraction
+    parentheses: bool = False
 
 
 @dataclass(slots=True)
