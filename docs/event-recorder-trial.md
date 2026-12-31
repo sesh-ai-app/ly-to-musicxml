@@ -21,6 +21,10 @@ LY_TO_MUSICXML_LILYPOND_BIN=/path/to/lilypond-2.27.6/bin/lilypond \
   python scripts/record_events.py tests/fixtures/recorder/q3-lyricsto.ly --brief
 ```
 
+## Later change (task F6, 2026-12-30)
+
+Translation only (`ly:run-translator`) turned out to fail on some input in LilyPond 2.27.6: any dotted rest raises `Wrong type (expecting real number): #<undefined>`, with or without the recorder. The recorder now processes each score the normal way under `-dno-print-pages`, which records the same events. On the generated 400-bar score that takes about 27 s instead of 13 s.
+
 ## Answers
 
 | # | Question | Answer |

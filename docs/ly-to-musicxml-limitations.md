@@ -59,13 +59,13 @@ Known limits:
 
 ## src/ly_to_musicxml/lilypond.py
 
-Runs LilyPond with the event recorder (`lily/record-events.ily`). LilyPond resolves includes, variables, `\relative` and Scheme, then runs only its translation step; nothing is laid out or printed. It warns when Scheme syntax is present because the output reflects one runtime evaluation.
+Runs LilyPond with the event recorder (`lily/record-events.ily`) and `-dno-print-pages`. LilyPond resolves includes, variables, `\relative` and Scheme, then processes each score; nothing is printed. A 400-bar, four-voice test score (25,600 notes) takes about 27 s, against about 17 s for LilyPond alone. It warns when Scheme syntax is present because the output reflects one runtime evaluation.
 
 LilyPond is found from `--lilypond-bin`, `LY_TO_MUSICXML_LILYPOND_BIN` or `PATH`, with no machine-specific default, and its version is read from `lilypond --version`. The wrapper declares that version. Scores with no length are not translated.
 
 ## src/ly_to_musicxml/lily/record-events.ily
 
-The event recorder (MIT). It adds an engraver to every score, staff, voice, lyrics and figured-bass context and writes one JSON line per event, with its moment, bar, position in the bar, context and source location, plus the book and score headers and an inventory of the source's notes, rests, syllables and figures. Percent and tremolo repeats are unfolded before translation.
+The event recorder (MIT). It adds an engraver to every score, staff, voice, lyrics and figured-bass context and writes one JSON line per event, with its moment, bar, position in the bar, context and source location, plus the book and score headers and an inventory of the source's notes, rests, syllables and figures. Percent and tremolo repeats are unfolded before translation; the music is copied for that only when the score has such a repeat, because copying is slow. Each score is processed the normal way, not with translation only (`ly:run-translator`), which fails on some input in 2.27.6, for example dotted rests. Properties are read at the end of each time step.
 
 ## src/ly_to_musicxml/events.py and timeline.py
 
@@ -75,8 +75,13 @@ Pitch accidentals are converted from LilyPond's internal alteration units to Mus
 
 Known limits:
 
-- One voice per staff is written. Voices on the same staff that never sound together are written as that voice; a voice that sounds at the same time is reported as Dropped_Music (`voice-dropped`, or `partcombine` when the part combiner made it).
-- Each staff is its own part, also in a `PianoStaff`. `\change Staff` and `\autoChange` notes stay on their voice's own staff, with a `staff-change` or `autochange` warning.
+- Every voice on a staff is written. Voice contexts that never sound together share one MusicXML voice, numbered in the order the contexts were created, so the main line keeps voice 1 through a `<< { } \\ { } >>` passage. Voices are written one after another in each measure with `backup`, and every silent span, including spacer rests, is a `forward`, so each voice fills the measure. Stems follow `\voiceOne`–`\voiceFour` and `\stemUp`/`\stemDown`. Directions keep the voice that produced them, with an `offset` when they fall inside one of that voice's notes. A clef, key or time change that falls inside a note in every voice is written after that note, with a warning.
+- Slur numbers are interleaved by voice (voice v of n uses v, v + n, ...), so voices never share a slur number.
+- The staves of a `PianoStaff` or `GrandStaff` are one part, with `staves` and a `staff` number on every note, direction and clef, numbered top to bottom. Voices are numbered 1–4 on staff 1, 5–8 on staff 2 and so on (sequentially if a staff has more than four). A key or time every staff has at the same moment is written once; otherwise per staff. Any other staff is its own part.
+- A `StaffGroup` or `ChoirStaff` is written as a `part-group` with a bracket, with its `instrumentName` as the group name.
+- Part names and abbreviations come from `instrumentName` and `shortInstrumentName`, on the `PianoStaff` or else its first staff that has one.
+- After `\change Staff` or `\autoChange`, a note is written on the staff it sounds on, in its own voice. A change to a staff of another part is warned (`staff-change` or `autochange`) and the note stays on its own staff.
+- Every output is checked against the MusicXML schema in `musicxml/schema/` by the tests, not at run time.
 - Lyrics and figured bass are reported as Dropped_Music (`outside-staff`). Grace notes are reported as Dropped_Music (`unsupported-node`).
 - Volta repeats are written once, without repeat barlines or endings (warning). Percent and tremolo repeats are written unfolded (warning).
 - Nested tuplets get the product of their ratios as `time-modification`, but no tuplet notations.
@@ -91,7 +96,7 @@ Builds the Conversion_Report (`--report`), described by `docs/conversion-report.
 Known limits:
 
 - `convertLy` is always `{"ran": false}` until `--convert-ly` exists.
-- Voice counts are per part with one staff: `found` is how many voices sound at once at most, `written` is 1.
+- Voice counts are per staff of each part: `found` and `written` are the number of MusicXML voices on that staff.
 
 ## src/ly_to_musicxml/model.py
 

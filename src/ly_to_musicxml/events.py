@@ -71,6 +71,7 @@ class Record:
     origin: dict[str, Any] | None
     flag_stroke: str | None
     index: int
+    stem: int | None = None
 
     @property
     def duration(self) -> Fraction:
@@ -172,6 +173,7 @@ def parse_records(lines: Iterable[str]) -> list[BookRecords]:
                 origin=raw.get("origin") or None,
                 flag_stroke=raw.get("flag-stroke") or None,
                 index=index,
+                stem=raw.get("stem") if isinstance(raw.get("stem"), int) and not isinstance(raw.get("stem"), bool) else None,
             )
             (current.events if rec == "event" else current.properties).append(record)
     return books

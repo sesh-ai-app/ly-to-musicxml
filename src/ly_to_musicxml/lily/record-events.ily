@@ -211,7 +211,9 @@
              (props . ,(recorder-event-props event))
              (origin . ,(recorder-origin (ly:event-property event 'origin #f)))
              (flag-stroke . ,(let ((f (assq-ref (ly:context-grob-definition context 'Flag) 'stroke-style)))
-                               (and (string? f) f))))
+                               (and (string? f) f)))
+             (stem . ,(let ((d (assq-ref (ly:context-grob-definition context 'Stem) 'direction)))
+                        (and (number? d) (not (zero? d)) d))))
            (recorder-where context)))
 
 #(define (recorder-flush!)
@@ -253,9 +255,11 @@
           (if (not held) (set! recorder-pending-order (cons event recorder-pending-order)))
           (if (or (not held) (> depth (car held)))
               (hashq-set! recorder-pending event (cons depth context))))))
+      ;; Properties are read when the time step ends: process-music does not
+      ;; run under skipTypesetting, but this does.
       ((stop-translation-timestep engraver)
+       (check-properties)
        (if (eq? (ly:context-name context) 'Score) (recorder-flush!)))
-      ((process-music engraver) (check-properties))
       ((finalize engraver)
        (recorder-write!
         (append `((rec . context-end) (context . ,(recorder-context-ref context)))
@@ -294,9 +298,9 @@
 %%
 %% The including file sets this as the book handler. For each score of each
 %% book and bookpart it writes a `score-start` record, an inventory of the
-%% source items in the score's music before translation (`tree`), and then runs
-%% only the translation step, with the score's own layout or the default one.
-%% Nothing is laid out or printed.
+%% source items in the score's music before translation (`tree`), and then
+%% processes the score with its own layout or the default one. The wrapper runs
+%% LilyPond with -dno-print-pages, so nothing is printed.
 
 #(define recorder-inventory-kinds
    '(NoteEvent RestEvent MultiMeasureRestEvent LyricEvent BassFigureEvent))
@@ -342,18 +346,36 @@
    (set! recorder-score-count (1+ recorder-score-count))
    ;; Percent and tremolo repeats are unfolded (lilypond-conversion 7.4); the
    ;; inventory is taken first, so the converter can warn about them.
+   ;; Copying the music is slow, so it is done only when such a repeat exists.
    (let* ((source (ly:score-music score))
-          (music (unfold-repeats '(percent tremolo) (ly:music-deep-copy source))))
+          (inventory (recorder-inventory source))
+          (music (if (any (lambda (i) (memq (assq-ref i 'kind) '(PercentRepeatedMusic TremoloRepeatedMusic)))
+                          inventory)
+                     (unfold-repeats '(percent tremolo) (ly:music-deep-copy source))
+                     source)))
      (recorder-write!
       `((rec . score-start) (score . ,recorder-score-count) (book . ,book-index)
         (score-in-book . ,score-in-book)
         (header . ,(recorder-header-fields (ly:score-header score)))
         (outputs . ,(map (lambda (od) (if (ly:output-def-lookup od 'is-layout #f) 'layout 'other))
                          (ly:score-output-defs score)))))
-     (recorder-write! `((rec . tree) (score . ,recorder-score-count) (items . ,(recorder-inventory source))))
+     (recorder-write! `((rec . tree) (score . ,recorder-score-count) (items . ,inventory)))
      ;; A score with no length has nothing to translate; LilyPond would only warn.
+     ;; Otherwise the score is processed the normal way (the wrapper runs
+     ;; LilyPond with -dno-print-pages, so nothing is printed). Running only
+     ;; the translation step (ly:run-translator) is not a path LilyPond uses
+     ;; itself, and it fails on some input, for example dotted rests in 2.27.6.
+     ;; The score is rebuilt with only a layout, so no MIDI file is written and
+     ;; a score with only a \midi block is still recorded.
      (if (ly:moment<? ZERO-MOMENT (ly:music-length music))
-         (ly:run-translator music (recorder-layout-of score)))
+         (let ((layout (recorder-layout-of score))
+               (paper (ly:parser-lookup '$defaultpaper))
+               (one (ly:make-score music)))
+           (ly:score-add-output-def! one layout)
+           (ly:book-process (ly:make-book paper (ly:score-header score) one)
+                            paper layout
+                            (string-append (dirname recorder-output-path) "/score-"
+                                           (number->string recorder-score-count)))))
      (recorder-flush!)
      (recorder-write! `((rec . score-end) (score . ,recorder-score-count)))))
 

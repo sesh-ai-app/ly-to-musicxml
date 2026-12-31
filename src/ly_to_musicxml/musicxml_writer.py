@@ -4,7 +4,7 @@ from fractions import Fraction
 from pathlib import Path
 import xml.etree.ElementTree as etree
 
-from .model import AttributesItem, BarlineItem, DirectionItem, ForwardItem, MeasureItem, MetronomeMark, Note, NoteGroupItem, OctaveShift, Part, Pitch, Score
+from .model import AttributesItem, BackupItem, BarlineItem, DirectionItem, ForwardItem, MeasureItem, MetronomeMark, Note, NoteGroupItem, OctaveShift, Part, Pitch, Score
 
 
 def write_score(score: Score, output_path: str | Path) -> None:
@@ -19,10 +19,27 @@ def build_musicxml_tree(score: Score) -> etree.ElementTree:
     root = etree.Element("score-partwise", version="4.0")
     _append_header(root, score)
     part_list = etree.SubElement(root, "part-list")
-    for part in score.parts:
+    starts: dict[int, list] = {}
+    stops: dict[int, list] = {}
+    for number, group in enumerate(score.part_groups, start=1):
+        starts.setdefault(group.first, []).append((number, group))
+        stops.setdefault(group.last, []).append(number)
+    for index, part in enumerate(score.parts):
+        for number, group in starts.get(index, []):
+            element = etree.SubElement(part_list, "part-group", type="start", number=str(number))
+            if group.name:
+                etree.SubElement(element, "group-name").text = group.name
+            if group.abbreviation:
+                etree.SubElement(element, "group-abbreviation").text = group.abbreviation
+            etree.SubElement(element, "group-symbol").text = group.symbol
+            etree.SubElement(element, "group-barline").text = "yes"
         score_part = etree.SubElement(part_list, "score-part", id=part.identifier)
         part_name = etree.SubElement(score_part, "part-name")
         part_name.text = part.name
+        if part.abbreviation:
+            etree.SubElement(score_part, "part-abbreviation").text = part.abbreviation
+        for number in reversed(stops.get(index, [])):
+            etree.SubElement(part_list, "part-group", type="stop", number=str(number))
 
     for part in score.parts:
         _append_part(root, part)
@@ -36,11 +53,8 @@ def _append_header(root: etree.Element, score: Score) -> None:
         movement_title = etree.SubElement(root, "movement-title")
         movement_title.text = title
 
+    # MusicXML order: creator, rights, encoding.
     identification = etree.SubElement(root, "identification")
-    encoding = etree.SubElement(identification, "encoding")
-    software = etree.SubElement(encoding, "software")
-    software.text = "ly-to-musicxml"
-
     composer = score.header.get("composer")
     if composer:
         creator = etree.SubElement(identification, "creator", type="composer")
@@ -56,17 +70,21 @@ def _append_header(root: etree.Element, score: Score) -> None:
         rights_elem = etree.SubElement(identification, "rights")
         rights_elem.text = rights
 
+    encoding = etree.SubElement(identification, "encoding")
+    software = etree.SubElement(encoding, "software")
+    software.text = "ly-to-musicxml"
+
 
 def _append_part(root: etree.Element, part: Part) -> None:
     part_elem = etree.SubElement(root, "part", id=part.identifier)
     current_divisions = 1
     has_emitted_clef = False
-    for measure in part.measures:
+    for position, measure in enumerate(part.measures):
         measure_elem = etree.SubElement(part_elem, "measure", number=str(measure.number))
         if measure.implicit:
             measure_elem.set("implicit", "yes")
         index = 0
-        opening_attributes = AttributesItem()
+        opening: list[AttributesItem] = []
         opening_directions: list[DirectionItem] = []
 
         while index < len(measure.items):
@@ -74,23 +92,23 @@ def _append_part(root: etree.Element, part: Part) -> None:
             if isinstance(item, AttributesItem):
                 if item.divisions is not None:
                     current_divisions = item.divisions
-                _merge_attributes(opening_attributes, item)
+                opening.append(item)
                 index += 1
                 continue
-            if isinstance(item, DirectionItem):
+            if isinstance(item, DirectionItem) and item.offset is None:
                 opening_directions.append(item)
                 index += 1
                 continue
             break
 
-        if not has_emitted_clef and opening_attributes.clef_sign is None:
-            opening_attributes.clef_sign = "G"
-            opening_attributes.clef_line = 2
+        if not has_emitted_clef and not any(a.clef_sign for a in opening) and part.staves == 1:
+            opening.append(AttributesItem(clef_sign="G", clef_line=2))
+        if position == 0 and part.staves > 1:
+            opening.insert(0, AttributesItem(staves=part.staves))
 
-        if _attributes_have_content(opening_attributes):
-            _append_attributes(measure_elem, opening_attributes)
-            if opening_attributes.clef_sign is not None:
-                has_emitted_clef = True
+        if opening and _attributes_have_content(opening):
+            _append_attributes(measure_elem, opening)
+            has_emitted_clef = has_emitted_clef or any(a.clef_sign for a in opening)
 
         for direction in opening_directions:
             _append_measure_item(measure_elem, direction, current_divisions)
@@ -98,17 +116,16 @@ def _append_part(root: etree.Element, part: Part) -> None:
         while index < len(measure.items):
             item = measure.items[index]
             if isinstance(item, AttributesItem):
-                merged = AttributesItem()
+                merged: list[AttributesItem] = []
                 while index < len(measure.items) and isinstance(measure.items[index], AttributesItem):
                     current = measure.items[index]
                     if current.divisions is not None:
                         current_divisions = current.divisions
-                    _merge_attributes(merged, current)
+                    merged.append(current)
                     index += 1
                 if _attributes_have_content(merged):
                     _append_attributes(measure_elem, merged)
-                    if merged.clef_sign is not None:
-                        has_emitted_clef = True
+                    has_emitted_clef = has_emitted_clef or any(a.clef_sign for a in merged)
                 continue
 
             _append_measure_item(measure_elem, item, current_divisions)
@@ -121,10 +138,15 @@ def _append_part(root: etree.Element, part: Part) -> None:
 
 def _append_measure_item(measure_elem: etree.Element, item: MeasureItem, divisions: int) -> None:
     if isinstance(item, AttributesItem):
-        _append_attributes(measure_elem, item)
+        _append_attributes(measure_elem, [item])
         return
     if isinstance(item, DirectionItem):
-        _append_direction(measure_elem, item)
+        _append_direction(measure_elem, item, divisions)
+        return
+    if isinstance(item, BackupItem):
+        backup = etree.SubElement(measure_elem, "backup")
+        duration = etree.SubElement(backup, "duration")
+        duration.text = str(int(item.duration * 4 * divisions))
         return
     if isinstance(item, NoteGroupItem):
         _append_note_group(measure_elem, item, divisions)
@@ -141,71 +163,69 @@ def _append_measure_item(measure_elem: etree.Element, item: MeasureItem, divisio
     raise TypeError(f"Unsupported measure item: {type(item)!r}")
 
 
-def _append_attributes(measure_elem: etree.Element, item: AttributesItem) -> None:
+def _append_attributes(measure_elem: etree.Element, items: list[AttributesItem]) -> None:
+    """One ``attributes`` element from several items. A later key, time or clef
+    replaces an earlier one for the same staff (None meaning every staff)."""
+
+    divisions = None
+    staves = None
+    keys: dict[int | None, AttributesItem] = {}
+    times: dict[int | None, AttributesItem] = {}
+    clefs: dict[int | None, AttributesItem] = {}
+    for item in items:
+        if item.divisions is not None:
+            divisions = item.divisions
+        if item.staves is not None:
+            staves = item.staves
+        if item.key_fifths is not None:
+            if item.staff is None:
+                keys.clear()
+            keys[item.staff] = item
+        if item.beats is not None and item.beat_type is not None:
+            if item.staff is None:
+                times.clear()
+            times[item.staff] = item
+        if item.clef_sign is not None:
+            clefs[item.staff] = item
+
     attributes = etree.SubElement(measure_elem, "attributes")
-    if item.divisions is not None:
-        divisions = etree.SubElement(attributes, "divisions")
-        divisions.text = str(item.divisions)
-    if item.key_fifths is not None:
+    if divisions is not None:
+        etree.SubElement(attributes, "divisions").text = str(divisions)
+    for staff, item in sorted(keys.items(), key=lambda kv: kv[0] or 0):
         key = etree.SubElement(attributes, "key")
-        fifths = etree.SubElement(key, "fifths")
-        fifths.text = str(item.key_fifths)
+        if staff is not None:
+            key.set("number", str(staff))
+        etree.SubElement(key, "fifths").text = str(item.key_fifths)
         if item.key_mode:
-            mode = etree.SubElement(key, "mode")
-            mode.text = item.key_mode
-    if item.beats is not None and item.beat_type is not None:
+            etree.SubElement(key, "mode").text = item.key_mode
+    for staff, item in sorted(times.items(), key=lambda kv: kv[0] or 0):
         time = etree.SubElement(attributes, "time")
-        beats = etree.SubElement(time, "beats")
-        beats.text = str(item.beats)
-        beat_type = etree.SubElement(time, "beat-type")
-        beat_type.text = str(item.beat_type)
-    if item.clef_sign is not None and item.clef_line is not None:
+        if staff is not None:
+            time.set("number", str(staff))
+        etree.SubElement(time, "beats").text = str(item.beats)
+        etree.SubElement(time, "beat-type").text = str(item.beat_type)
+    if staves is not None:
+        etree.SubElement(attributes, "staves").text = str(staves)
+    for staff, item in sorted(clefs.items(), key=lambda kv: kv[0] or 0):
         clef = etree.SubElement(attributes, "clef")
-        sign = etree.SubElement(clef, "sign")
-        sign.text = item.clef_sign
-        line = etree.SubElement(clef, "line")
-        line.text = str(item.clef_line)
+        if staff is not None:
+            clef.set("number", str(staff))
+        etree.SubElement(clef, "sign").text = item.clef_sign
+        if item.clef_line is not None:
+            etree.SubElement(clef, "line").text = str(item.clef_line)
         if item.clef_octave_change is not None:
-            octave_change = etree.SubElement(clef, "clef-octave-change")
-            octave_change.text = str(item.clef_octave_change)
+            etree.SubElement(clef, "clef-octave-change").text = str(item.clef_octave_change)
 
 
-def _merge_attributes(target: AttributesItem, source: AttributesItem) -> None:
-    if source.divisions is not None:
-        target.divisions = source.divisions
-    if source.key_fifths is not None:
-        target.key_fifths = source.key_fifths
-    if source.key_mode is not None:
-        target.key_mode = source.key_mode
-    if source.beats is not None:
-        target.beats = source.beats
-    if source.beat_type is not None:
-        target.beat_type = source.beat_type
-    if source.clef_sign is not None:
-        target.clef_sign = source.clef_sign
-    if source.clef_line is not None:
-        target.clef_line = source.clef_line
-    if source.clef_octave_change is not None:
-        target.clef_octave_change = source.clef_octave_change
-
-
-def _attributes_have_content(item: AttributesItem) -> bool:
+def _attributes_have_content(items: list[AttributesItem]) -> bool:
     return any(
         value is not None
-        for value in (
-            item.divisions,
-            item.key_fifths,
-            item.key_mode,
-            item.beats,
-            item.beat_type,
-            item.clef_sign,
-            item.clef_line,
-            item.clef_octave_change,
-        )
+        for item in items
+        for value in (item.divisions, item.key_fifths, item.beats, item.clef_sign, item.staves)
     )
 
 
-def _append_direction(measure_elem: etree.Element, item: DirectionItem) -> None:
+def _append_direction(measure_elem: etree.Element, item: DirectionItem, divisions: int = 1) -> None:
     if not any([item.words, item.dynamics, item.wedge, item.metronome, item.octave_shift]):
         return
     direction = etree.SubElement(measure_elem, "direction")
@@ -226,9 +246,6 @@ def _append_direction(measure_elem: etree.Element, item: DirectionItem) -> None:
     if item.metronome is not None:
         direction_type = etree.SubElement(direction, "direction-type")
         _append_metronome(direction_type, item.metronome)
-        if item.metronome.sound_tempo is not None:
-            sound = etree.SubElement(direction, "sound")
-            sound.set("tempo", f"{item.metronome.sound_tempo:g}")
 
     if item.wedge:
         direction_type = etree.SubElement(direction, "direction-type")
@@ -237,6 +254,19 @@ def _append_direction(measure_elem: etree.Element, item: DirectionItem) -> None:
     if item.octave_shift is not None:
         direction_type = etree.SubElement(direction, "direction-type")
         _append_octave_shift(direction_type, item.octave_shift)
+
+    # MusicXML order after the direction types: offset, voice, staff, sound.
+    if item.offset:
+        offset = etree.SubElement(direction, "offset")
+        offset.text = str(int(item.offset * 4 * divisions))
+    if item.voice is not None:
+        voice = etree.SubElement(direction, "voice")
+        voice.text = str(item.voice)
+    if item.staff is not None:
+        etree.SubElement(direction, "staff").text = str(item.staff)
+    if item.metronome is not None and item.metronome.sound_tempo is not None:
+        sound = etree.SubElement(direction, "sound")
+        sound.set("tempo", f"{item.metronome.sound_tempo:g}")
 
 
 def _append_metronome(direction_type: etree.Element, metronome_mark: MetronomeMark) -> None:
@@ -293,12 +323,20 @@ def _append_note(measure_elem: etree.Element, note: Note, divisions: int, is_cho
     for _ in range(note.dots):
         etree.SubElement(note_elem, "dot")
 
+
     if note.tuplet_actual is not None and note.tuplet_normal is not None:
         time_mod = etree.SubElement(note_elem, "time-modification")
         actual_notes = etree.SubElement(time_mod, "actual-notes")
         actual_notes.text = str(note.tuplet_actual)
         normal_notes = etree.SubElement(time_mod, "normal-notes")
         normal_notes.text = str(note.tuplet_normal)
+
+    if note.stem and not note.is_rest:
+        stem = etree.SubElement(note_elem, "stem")
+        stem.text = note.stem
+
+    if note.staff is not None:
+        etree.SubElement(note_elem, "staff").text = str(note.staff)
 
     _append_note_notations(note_elem, note)
 
