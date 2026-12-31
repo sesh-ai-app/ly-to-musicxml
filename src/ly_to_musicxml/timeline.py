@@ -12,8 +12,9 @@ the contexts were created, so the main line keeps voice 1 through a
 ``<< { } \\ { } >>`` passage. Each measure writes its voices one after another,
 with ``backup`` between them, and each voice is padded with ``forward`` so its
 durations add up to the measure. Lyrics (task F8) are attached to the note LilyPond sets each syllable under: the
-note in the associated voice that starts at the syllable's moment. Figured bass and
-grace notes are still reported as dropped.
+note in the associated voice that starts at the syllable's moment. Figured bass (task F9)
+is written in the part of the staff it accompanies. Grace notes are still reported
+as dropped.
 """
 
 from __future__ import annotations
@@ -31,6 +32,8 @@ from .model import (
     BackupItem,
     Book,
     DirectionItem,
+    Figure,
+    FiguredBassItem,
     ForwardItem,
     Issue,
     Lyric,
@@ -285,6 +288,8 @@ class Placed:
     seq: int
     item: MeasureItem
     voice: int | None = None
+    # For figured bass: the voices of the staff it belongs to.
+    candidates: tuple[int, ...] = ()
 
 
 @dataclass(slots=True)
@@ -449,6 +454,7 @@ class ScoreBuilder:
 
         voices_by_staff: dict[int, list[int]] = defaultdict(list)
         lyric_contexts: list[int] = []
+        figure_contexts: list[int] = []
         for number, events in sorted(self.by_ctx.items()):
             ctx = contexts.get(number)
             content = [e for e in events if e.kind in CONTENT_KINDS]
@@ -466,6 +472,8 @@ class ScoreBuilder:
                 voices_by_staff[home].append(number)
             elif ctx.type == "Lyrics":
                 lyric_contexts.append(number)
+            elif ctx.type == "FiguredBass":
+                figure_contexts.append(number)
             elif content:
                 where = ctx.label
                 self.issue(
@@ -491,6 +499,8 @@ class ScoreBuilder:
             self.build_staff(build, voices_by_staff.get(build.number, []))
         self.voices_by_staff = voices_by_staff
         self.attach_lyrics(lyric_contexts)
+        for number in figure_contexts:
+            self.attach_figures(number)
 
         self.account()
 
@@ -816,6 +826,146 @@ class ScoreBuilder:
         )
         return staff.staff_number
 
+    # -- figured bass --
+
+    ACCIDENTALS = {Fraction(0): "natural", Fraction(1, 2): "sharp", Fraction(-1, 2): "flat", Fraction(1): "double-sharp", Fraction(-1): "flat-flat"}
+
+    def figure_staff(self, fb: int) -> StaffBuild | None:
+        """The staff a FiguredBass context accompanies (Requirement 6.2): the staff
+        it is inside; otherwise, of the staves directly above and below it, the one
+        whose notes start with more of its figure groups; on a tie, the one above,
+        where continuo figures are usually written."""
+
+        inside = self.staff_of(fb)
+        if inside in self.builds:
+            return self.builds[inside]
+        order = sorted(self.builds)
+        above = max((n for n in order if n < fb), default=None)
+        below = min((n for n in order if n > fb), default=None)
+        onsets = {e.moment.main for e in self.by_ctx[fb] if e.kind == "bass-figure-event" and not e.moment.is_grace}
+
+        def matches(staff: int | None) -> int:
+            if staff is None:
+                return -1
+            starts = {at for v in self.voices_by_staff.get(staff, []) for at, _ in self.voice_notes.get(v, [])}
+            return len(onsets & starts)
+
+        best = max((c for c in (above, below) if c is not None), key=lambda c: (matches(c), c == above), default=None)
+        return self.builds.get(best) if best is not None else None
+
+    def figure_property(self, fb: int, name: str, moment: Fraction, default: Any) -> Any:
+        value = default
+        for p in sorted((p for p in self.r.properties if p.kind == name and p.moment.main <= moment), key=lambda p: (p.moment.main, p.index)):
+            if p.ctx == fb or self.r.contexts.get(p.ctx) is not None and self.r.contexts[p.ctx].type == "Score":
+                value = p.props.get("value")
+        return value
+
+    def attach_figures(self, fb: int) -> None:
+        # A rest in \\figuremode is a gap in the figures, not music: it is not
+        # written, and it ends every continuation line, as in LilyPond.
+        rests = {e.moment.main for e in self.by_ctx[fb] if e.kind in ("rest-event", "multi-measure-rest-event")}
+        for e in self.by_ctx[fb]:
+            if e.kind in ("rest-event", "multi-measure-rest-event"):
+                self.status[e.index] = "ignored"
+        events = [e for e in self.by_ctx[fb] if e.kind == "bass-figure-event"]
+        graces = [e for e in events if e.moment.is_grace]
+        if graces:
+            self.issue("unsupported-node", "Figures on grace notes are not converted.", graces, dropped=True)
+        events = [e for e in events if not e.moment.is_grace]
+        staff = self.figure_staff(fb)
+        if staff is None:
+            if events:
+                self.issue("figure-unattached", "Figured bass with no staff to accompany was not converted.", events, dropped=True)
+            return
+        candidates = tuple(staff.voice_base + k + 1 for k in range(staff.voices_found))
+        groups: dict[Fraction, list[Record]] = defaultdict(list)
+        for e in events:
+            groups[e.moment.main].append(e)
+
+        previous: tuple[Fraction, list[Record], list[Figure]] | None = None
+        for moment in sorted(groups):
+            group = groups[moment]
+            length = max(e.duration for e in group)
+            extenders = bool(self.figure_property(fb, "useBassFigureExtenders", moment, False))
+            alteration_side = self.figure_property(fb, "figuredBassAlterationDirection", moment, -1)
+            figures = []
+            for e in group:
+                figures.append(self.figure(e, alteration_side, staff))
+            if previous is not None and any(previous[0] <= r < moment for r in rests):
+                previous = None
+            if extenders and previous is not None and previous[0] + max(x.duration for x in previous[1]) == moment:
+                # As LilyPond's Figured_bass_engraver: a figure equal to any not
+                # yet continued figure of the previous group continues it.
+                used: set[int] = set()
+                for i, (e, figure) in enumerate(zip(group, figures)):
+                    if figure.number is None or e.props.get("no-continuation"):
+                        continue
+                    j = next((j for j, before in enumerate(previous[1]) if j not in used and self.same_figure(before, e)), None)
+                    if j is None:
+                        continue
+                    used.add(j)
+                    earlier = previous[2][j]
+                    earlier.extend = "continue" if earlier.extend in ("stop", "continue") else "start"
+                    figures[i] = Figure(extend="stop")
+            brackets = [bool(e.props.get("bracket-start") or e.props.get("bracket-stop")) for e in group]
+            inside = self.bracketed(group)
+            if any(brackets) and not all(inside):
+                self.warn_once(("figure-brackets", fb), "other",
+                               "Brackets around some figures of a group are written as parentheses around the whole group.",
+                               group, staff.part_id)
+            for e in group:
+                if e.props.get("alteration-bracket"):
+                    self.warn_once(("alteration-bracket", fb), "other", "Brackets around a figure's accidental are not written.", group, staff.part_id)
+            _, m_end = self.grid.bounds(self.grid.index(moment))
+            item = FiguredBassItem(figures=figures, duration=min(length, m_end - moment), parentheses=any(brackets))
+            self.seq += 1
+            staff.placed.append(Placed(moment, 1, self.seq, item, None, candidates))
+            for e in group:
+                self.status[e.index] = "written"
+            previous = (moment, group, figures)
+
+    @staticmethod
+    def bracketed(group: list[Record]) -> list[bool]:
+        inside, depth = [], False
+        for e in group:
+            if e.props.get("bracket-start"):
+                depth = True
+            inside.append(depth)
+            if e.props.get("bracket-stop"):
+                depth = False
+        return inside
+
+    @staticmethod
+    def same_figure(a: Record, b: Record) -> bool:
+        keys = ("figure", "alteration", "augmented", "diminished", "augmented-slash", "text")
+        return all(a.props.get(k) == b.props.get(k) for k in keys)
+
+    def figure(self, e: Record, alteration_side: Any, staff: StaffBuild) -> Figure:
+        p = e.props
+        number = p.get("figure") if isinstance(p.get("figure"), int) and not isinstance(p.get("figure"), bool) else None
+        figure = Figure(number=number)
+        suffixes = []
+        if "alteration" in p and p.get("alteration") is not False:
+            name = self.ACCIDENTALS.get(fraction(p.get("alteration")))
+            if name is None:
+                self.warn_once(("figure-alteration", p.get("alteration")), "other", f"A figure alteration of {p.get('alteration')} is not written.", [e], staff.part_id)
+            elif number is None or alteration_side != 1:
+                figure.prefix = name
+            else:
+                suffixes.append(name)
+        if p.get("augmented"):
+            suffixes.append("plus")
+        if p.get("diminished"):
+            suffixes.append("slash")
+        if p.get("augmented-slash"):
+            suffixes.append("back-slash")
+        if suffixes:
+            figure.suffix = suffixes[0]
+            if len(suffixes) > 1:
+                self.warn_once(("figure-suffixes", e.index), "other",
+                               f"A figure has several marks after it ({', '.join(suffixes)}); only {suffixes[0]} is written.", [e], staff.part_id)
+        return figure
+
     # -- lyrics --
 
     def attach_lyrics(self, lyric_contexts: list[int]) -> None:
@@ -1071,7 +1221,7 @@ class ScoreBuilder:
         for p in placed:
             start, _ = grid.bounds(min(grid.index(p.moment), last))
             divisions = _lcm(divisions, ((p.moment - start) * 4).denominator)
-            if isinstance(p.item, NoteGroupItem):
+            if isinstance(p.item, (NoteGroupItem, FiguredBassItem)):
                 divisions = _lcm(divisions, (p.item.duration * 4).denominator)
         for index in range(last + 1):
             start, end = grid.bounds(index)
@@ -1133,7 +1283,17 @@ class ScoreBuilder:
 
         lead: list[MeasureItem] = []
         assigned: dict[int, list[Placed]] = defaultdict(list)
+        loose_figures: list[Placed] = []
         for p in sorted(others, key=lambda p: (p.moment, p.order, p.seq)):
+            if isinstance(p.item, FiguredBassItem):
+                # Before the bass note that starts with it (the lowest such voice),
+                # otherwise in a pass of its own after the voices.
+                starting = [v for v in p.candidates if v in streams and any(q.moment == p.moment for q in streams[v])]
+                if starting:
+                    assigned[starting[-1]].append(p)
+                else:
+                    loose_figures.append(p)
+                continue
             at_start = p.moment <= start
             if isinstance(p.item, AttributesItem):
                 if at_start or not numbers:
@@ -1160,6 +1320,7 @@ class ScoreBuilder:
         items: list[MeasureItem] = list(lead)
         if not numbers:
             items.append(ForwardItem(duration=end - start, voice=1))
+            self.loose_figure_pass(items, loose_figures, start, end)
             return items
         for k, v in enumerate(numbers):
             if k > 0:
@@ -1187,7 +1348,25 @@ class ScoreBuilder:
                 message = f"Measure {index + 1} overfilled by {t - end} in voice {v}; preserving note order in output."
                 self.warnings.append(message)
                 self.issues.append(Issue(kind="measure-overfilled", message=message, part=part.part_id, measure=index + 1))
+        self.loose_figure_pass(items, loose_figures, start, end)
         return items
+
+    @staticmethod
+    def loose_figure_pass(items: list[MeasureItem], figures: list[Placed], start: Fraction, end: Fraction) -> None:
+        """Figures with no note starting under them: back to the start of the
+        measure, then forward to each figure's position (Requirement 6.5)."""
+
+        if not figures:
+            return
+        items.append(BackupItem(duration=end - start))
+        t = start
+        for p in sorted(figures, key=lambda p: (p.moment, p.seq)):
+            if p.moment > t:
+                items.append(ForwardItem(duration=p.moment - t, voice=None))
+                t = p.moment
+            items.append(p.item)
+        if t < end:
+            items.append(ForwardItem(duration=end - t, voice=None))
 
 
 def scale_of(record: Record) -> Fraction:

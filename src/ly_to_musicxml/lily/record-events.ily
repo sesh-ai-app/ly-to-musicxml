@@ -184,7 +184,8 @@
      shortInstrumentName instrumentTransposition associatedVoice
      associatedVoiceContext associatedVoiceType stanza repeatCommands
      whichBar ignoreMelismata melismaBusy melismaBusyProperties
-     voiceStemDirection stemDirection))
+     voiceStemDirection stemDirection useBassFigureExtenders
+     figuredBassAlterationDirection figuredBassPlusDirection))
 
 #(define (recorder-property-value v)
    (cond ((ly:pitch? v) (recorder-pitch v))
